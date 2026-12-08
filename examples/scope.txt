@@ -1,0 +1,8 @@
+# Plain-text scope example
+name: example-protocol
+protocol: lending
+domain: example.com
+*.example.com
+exclude: status.example.com
+contract: 0x1111111111111111111111111111111111111111 chain 1 Vault
+chain: base

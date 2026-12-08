@@ -1,0 +1,14 @@
+name: example-protocol
+protocol_type: lending
+domains:
+  - example.com
+  - "*.example.com"
+excluded_domains:
+  - status.example.com
+contracts:
+  - address: "0x1111111111111111111111111111111111111111"
+    chain_id: 1
+    label: Vault
+chain_ids: [1, 8453]
+known_issues:
+  - Floating pragma is informational only
