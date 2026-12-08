@@ -164,3 +164,14 @@ class TransportErrorTests(unittest.TestCase):
         second = tester.test("https://example.com/search", "q")
         self.assertIn("skipped", second["evidence"])
         self.assertEqual(tester.request_count, 1)
+
+
+class MapperPrecisionTests(unittest.TestCase):
+    def test_minified_ternary_not_query_params(self):
+        from sentinel.mapper import extract_js_surface
+        surface = extract_js_surface(
+            "const x=a?b=c:d; fetch('/api/search?query=1');"
+            "const u=\"https://example.com/?address=1\";")
+        self.assertIn("query", surface["params"])
+        self.assertIn("address", surface["params"])
+        self.assertNotIn("b", surface["params"])

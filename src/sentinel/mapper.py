@@ -141,7 +141,8 @@ def extract_js_surface(js_text: str) -> dict[str, Any]:
         r"""searchParams\.get\(\s*["']([\w\-]+)["']\s*\)""", js_text
     ):
         params.add(match.group(1))
-    for match in re.finditer(r"[?&]([A-Za-z_][\w\-]*)=", js_text):
+    for match in re.finditer(
+            r"""["'`][^"'`\s]*[?&]([A-Za-z_][\w\-]{1,40})=""", js_text):
         params.add(match.group(1))
 
     roles: set[str] = set()

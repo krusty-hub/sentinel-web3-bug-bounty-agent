@@ -269,6 +269,12 @@ class MapperAgent:
             if key not in seen:
                 seen.add(key); deduped.append(cand)
         surface["xss_candidates"] = deduped
+        excluded_seen = set(); excluded = []
+        for item in surface["excluded_web_urls"]:
+            key = (item["url"], item["reason"])
+            if key not in excluded_seen:
+                excluded_seen.add(key); excluded.append(item)
+        surface["excluded_web_urls"] = excluded
         surface["params"] = sorted(set(surface.get("params") or []))
         surface["routes"] = sorted(set(surface.get("routes") or []))
 
@@ -304,7 +310,7 @@ class Web2HunterAgent:
             findings.append(Finding(
                 title=f"Potential DOM XSS sink ({sink.get('kind')})",
                 severity="medium", cwe="CWE-79",
-                component=str(sink.get("label")),
+                component=f"{sink.get('label')}:{sink.get('line')}",
                 root_cause="Attacker-controlled data may reach an HTML sink "
                            "without a nearby sanitizer.",
                 description="Static DOM sink analysis only. No executable "
@@ -339,6 +345,13 @@ class Web2HunterAgent:
         page_urls = [p["url"] for p in surface.get("web_pages") or []
                      if p.get("status") and int(p["status"]) < 400]
         seen = {(c["url"], c["param"]) for c in candidates}
+        common_params = ["q", "search", "query", "keyword", "term", "name"]
+        for param in common_params:
+            for url in page_urls:
+                if (url, param) not in seen:
+                    candidates.append({"url": url, "param": param,
+                                       "source": "common_param"})
+                    seen.add((url, param))
         for param in surface.get("params") or []:
             for url in page_urls:
                 if (url, param) not in seen:

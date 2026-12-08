@@ -289,6 +289,8 @@ def cmd_run(args: argparse.Namespace) -> int:
             "costs": results["costs"],
             "human_review": results["human_review"],
             "reports": list(results["reporter"]["reports"].keys()),
+            "active_results": results["web2_hunter"].get(
+                "active_results", []),
         }
         if args.out:
             Path(args.out).write_text(json.dumps(
