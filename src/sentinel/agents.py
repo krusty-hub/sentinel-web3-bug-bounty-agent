@@ -130,6 +130,14 @@ class MapperAgent:
                     surface["third_party"].setdefault(key, []).extend(values)
                 surface.setdefault("env_vars", []).extend(
                     extracted.get("env_vars") or [])
+                surface.setdefault("params", []).extend(
+                    extracted.get("params") or [])
+                from .xss import extract_dom_xss_surface
+                label = js.get("name", "bundle") if isinstance(js, dict) else "bundle"
+                dom = extract_dom_xss_surface(text, label)
+                surface.setdefault("dom_xss", {"sinks": [], "sources": []})
+                surface["dom_xss"]["sinks"].extend(dom["sinks"])
+                surface["dom_xss"]["sources"].extend(dom["sources"])
             if ctx.inputs.get("openapi"):
                 surface["endpoints"].extend(
                     mapper_mod.parse_openapi(ctx.inputs["openapi"]))
@@ -151,6 +159,8 @@ class MapperAgent:
                 abi_map = mapper_mod.map_abi(ctx.inputs["abi"])
                 surface["abi"] = abi_map
                 surface["functions"].extend(abi_map.get("functions") or [])
+            if ctx.inputs.get("web_urls") and ctx.http is not None:
+                self._fetch_web_pages(ctx, surface, mapper_mod)
             if ctx.inputs.get("graphql_url") and ctx.http is not None \
                     and ctx.inputs.get("authorized_active"):
                 client = mapper_mod.GraphQLClient(
@@ -168,6 +178,93 @@ class MapperAgent:
                   f"{len(surface.get('endpoints', []))} endpoints, "
                   f"{len(surface.get('routes', []))} routes")
         return {"surface_map": surface}
+
+    def _fetch_web_pages(self, ctx: EngagementContext,
+                         surface: dict[str, Any], mapper_mod: Any) -> None:
+        """Fetch in-scope pages and same-scope scripts for XSS mapping."""
+        from urllib.parse import urlparse
+        from .xss import extract_dom_xss_surface, extract_html_surface
+        surface.setdefault("web_pages", [])
+        surface.setdefault("xss_candidates", [])
+        surface.setdefault("dom_xss", {"sinks": [], "sources": []})
+        surface.setdefault("excluded_web_urls", [])
+        surface.setdefault("web_request_count", 0)
+        stopped: set[str] = set()
+        for url in ctx.inputs.get("web_urls") or []:
+            if not ctx.scope.is_url_in_scope(url):
+                surface["excluded_web_urls"].append(
+                    {"url": url, "reason": "out of scope"})
+                ctx.audit(self.name, "web_url_excluded", url)
+                continue
+            host = urlparse(url).hostname or ""
+            if host in stopped:
+                surface["web_pages"].append(
+                    {"url": url, "skipped": "host stopped after 429 or WAF"})
+                continue
+            try:
+                response = ctx.http.request("GET", url, {})
+                surface["web_request_count"] += 1
+            except Exception as exc:
+                surface["web_pages"].append(
+                    {"url": url, "error": f"{type(exc).__name__}: {exc}"})
+                continue
+            body = response.text[:2_000_000]
+            page = {"url": url, "final_url": getattr(response, "url", url),
+                    "status": int(response.status),
+                    "content_type": (response.headers or {}).get(
+                        "Content-Type", "")}
+            if response.status == 429:
+                stopped.add(host)
+            extracted = extract_html_surface(body, url)
+            page.update({k: extracted[k] for k in
+                         ("scripts", "links", "forms", "xss_candidates")})
+            surface["xss_candidates"].extend(extracted["xss_candidates"])
+            surface["dom_xss"]["sinks"].extend(extracted["dom_xss"]["sinks"])
+            surface["dom_xss"]["sources"].extend(
+                extracted["dom_xss"]["sources"])
+            fetched_scripts = []
+            for script_url in extracted["scripts"][:8]:
+                if not ctx.scope.is_url_in_scope(script_url):
+                    surface["excluded_web_urls"].append(
+                        {"url": script_url, "reason": "script out of scope"})
+                    continue
+                if (urlparse(script_url).hostname or "") in stopped:
+                    continue
+                try:
+                    script_resp = ctx.http.request("GET", script_url, {})
+                    surface["web_request_count"] += 1
+                except Exception as exc:
+                    fetched_scripts.append(
+                        {"url": script_url,
+                         "error": f"{type(exc).__name__}: {exc}"})
+                    continue
+                if script_resp.status == 429:
+                    stopped.add(urlparse(script_url).hostname or "")
+                text = script_resp.text[:2_000_000]
+                js_surface = mapper_mod.extract_js_surface(text)
+                surface["routes"].extend(js_surface.get("routes") or [])
+                surface["routes"].extend(js_surface.get("api_paths") or [])
+                surface.setdefault("params", []).extend(
+                    js_surface.get("params") or [])
+                dom = extract_dom_xss_surface(text, script_url)
+                surface["dom_xss"]["sinks"].extend(dom["sinks"])
+                surface["dom_xss"]["sources"].extend(dom["sources"])
+                fetched_scripts.append(
+                    {"url": script_url, "status": int(script_resp.status),
+                     "bytes": len(script_resp.body or b""),
+                     "params": js_surface.get("params") or [],
+                     "dom_sinks": len(dom["sinks"])})
+            page["fetched_scripts"] = fetched_scripts
+            surface["web_pages"].append(page)
+        # Dedupe candidates and params while preserving order.
+        seen = set(); deduped = []
+        for cand in surface["xss_candidates"]:
+            key = (cand["url"], cand["param"])
+            if key not in seen:
+                seen.add(key); deduped.append(cand)
+        surface["xss_candidates"] = deduped
+        surface["params"] = sorted(set(surface.get("params") or []))
+        surface["routes"] = sorted(set(surface.get("routes") or []))
 
 
 class Web2HunterAgent:
@@ -194,7 +291,29 @@ class Web2HunterAgent:
                     confidence=hit.confidence,
                     evidence=f"{hit.kind} at line {hit.line}: {hit.redacted}",
                     detector="bundle_secret_classifier", vuln_class="secret_exposure"))
+        surface = ctx.tig.kv_get("surface_map", {}) or {}
+        for sink in (surface.get("dom_xss") or {}).get("sinks") or []:
+            if sink.get("sanitizer_nearby"):
+                continue
+            findings.append(Finding(
+                title=f"Potential DOM XSS sink ({sink.get('kind')})",
+                severity="medium", cwe="CWE-79",
+                component=str(sink.get("label")),
+                root_cause="Attacker-controlled data may reach an HTML sink "
+                           "without a nearby sanitizer.",
+                description="Static DOM sink analysis only. No executable "
+                            "proof was produced, so this stays parked.",
+                impact="Possible script execution in a victim browser if "
+                       "untrusted data reaches the sink.",
+                remediation="Use textContent or sanitize with DOMPurify "
+                            "before HTML insertion.",
+                confidence=float(sink.get("confidence") or 0.45),
+                evidence=json.dumps(sink, default=str)[:2000],
+                detector="dom_xss_sink", vuln_class="xss"))
         active_results: list[dict[str, Any]] = []
+        if ctx.inputs.get("authorized_active") and ctx.inputs.get("xss_checks") \
+                and ctx.http is not None:
+            active_results.extend(self._xss(ctx, findings, surface))
         if ctx.inputs.get("authorized_active") and ctx.inputs.get("base_url") \
                 and ctx.http is not None:
             active_results = self._active(ctx, findings)
@@ -203,6 +322,51 @@ class Web2HunterAgent:
                       "authorized_active flag not set")
         ids = _store_findings(ctx, self.name, findings)
         return {"finding_ids": ids, "active_results": active_results}
+
+
+    def _xss(self, ctx: EngagementContext, findings: list[Finding],
+             surface: dict[str, Any]) -> list[dict[str, Any]]:
+        from .xss import ReflectedXssTester
+        tester = ReflectedXssTester(ctx.http, ctx.scope, authorized=True)
+        candidates = list(surface.get("xss_candidates") or [])
+        # Discovered bundle params are tested on each fetched page, capped.
+        page_urls = [p["url"] for p in surface.get("web_pages") or []
+                     if p.get("status") and int(p["status"]) < 400]
+        seen = {(c["url"], c["param"]) for c in candidates}
+        for param in surface.get("params") or []:
+            for url in page_urls:
+                if (url, param) not in seen:
+                    candidates.append({"url": url, "param": param,
+                                       "source": "bundle_param"})
+                    seen.add((url, param))
+        results: list[dict[str, Any]] = []
+        for candidate in candidates[:60]:
+            result = tester.test(candidate["url"], candidate["param"],
+                                 authorized=True)
+            result["candidate_source"] = candidate.get("source")
+            results.append(result)
+            if result.get("verdict") == "confirmed":
+                _append_result_finding(findings, result, "xss")
+            elif result.get("verdict") == "inconclusive" and \
+                    (result.get("evidence") or {}).get(
+                        "classification", {}).get("reflected"):
+                findings.append(Finding(
+                    title="Reflected marker without executable context in "
+                          f"{candidate['param']} parameter",
+                    severity="low", cwe="CWE-79",
+                    component=candidate["url"],
+                    root_cause="Input reflected, but SENTINEL did not prove "
+                               "an executable context.",
+                    description="Reflection alone is not a bug. Parked by "
+                                "the validator gate.",
+                    impact="Unproven.",
+                    remediation="Keep context-aware output encoding.",
+                    confidence=0.4,
+                    evidence=json.dumps(result.get("evidence"), default=str)[:2000],
+                    detector="reflected_xss_marker", vuln_class="xss"))
+        ctx.audit(self.name, "xss_checks_complete",
+                  f"{len(results)} candidates, {tester.request_count} requests")
+        return results
 
     def _active(self, ctx: EngagementContext,
                 findings: list[Finding]) -> list[dict[str, Any]]:

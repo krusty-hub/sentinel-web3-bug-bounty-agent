@@ -64,6 +64,9 @@ sentinel run --scope scope.json --db engagement/sentinel.db \
 sentinel hunt-web2 --scope scope.json --db engagement/sentinel.db \
   --base-url https://app.example.com --authorized-active \
   --sessions sessions.json --endpoints endpoints.json --resource-ids 1
+# XSS mapping and benign reflected-marker checks on in-scope pages.
+sentinel run --scope scope.json --db engagement/sentinel.db \
+  --web-url https://app.example.com --authorized-active --xss-checks
 sentinel validate --db engagement/sentinel.db
 sentinel report --db engagement/sentinel.db --finding-id 1 --platform immunefi
 sentinel dashboard --db engagement/sentinel.db

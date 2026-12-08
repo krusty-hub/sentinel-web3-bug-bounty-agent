@@ -71,7 +71,7 @@ service.
 | Env var leakage classification | `secrets.py`, `web2.py` EnvLeakageClassifier | `test_detectors.py`, `test_web2.py` |
 | Debug/staging paths | `web2.py` DebugPathChecker | local fixture server |
 | Auth/session: logout, reset entropy, OAuth, SIWE replay | `auth_checks.py` | `test_web2.py` |
-| Injection benign markers: SQLi differential, SSRF canary, stored XSS marker, race, business logic | `web2.py` InjectionTester | local fixture server |
+| Injection benign markers: SQLi differential, SSRF canary, stored and reflected XSS markers, DOM sink analysis, race, business logic | `web2.py` InjectionTester | local fixture server |
 | Slither and Aderyn cross-validation | `tool_adapters.py`, `contract_analysis.py` | fixture JSON parsers, honest missing-tool |
 | Halmos invariant generation and parsing | `tool_adapters.py` | generation plus parser fixtures |
 | Custom detectors incl. blueprint list, reentrancy, oracle, flash loan, bridge, MEV | `solidity.py`, `contract_analysis.py` | `test_detectors.py`, `test_web3.py` |

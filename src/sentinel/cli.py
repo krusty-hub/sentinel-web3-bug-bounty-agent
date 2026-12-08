@@ -101,6 +101,9 @@ def _read_inputs(args: argparse.Namespace) -> dict[str, Any]:
             Path(args.openapi).read_text(encoding="utf-8"))
     if getattr(args, "base_url", None):
         inputs["base_url"] = args.base_url
+    if getattr(args, "web_url", None):
+        inputs["web_urls"] = args.web_url
+    inputs["xss_checks"] = bool(getattr(args, "xss_checks", False))
     inputs["authorized_active"] = bool(getattr(args, "authorized_active", False))
     if getattr(args, "sessions", None):
         inputs["sessions"] = json.loads(
@@ -527,6 +530,11 @@ def _add_input_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--abi", help="ABI JSON file")
     p.add_argument("--openapi", help="OpenAPI/Swagger JSON file")
     p.add_argument("--base-url", help="in-scope target base URL")
+    p.add_argument("--web-url", action="append", default=[],
+                   help="in-scope web page to map for XSS (repeatable)")
+    p.add_argument("--xss-checks", action="store_true",
+                   help="run benign reflected XSS marker checks; requires "
+                        "--authorized-active")
     p.add_argument("--authorized-active", action="store_true",
                    help="operator confirms active testing is authorized")
     p.add_argument("--sessions", help="JSON file with operator sessions a/b")
