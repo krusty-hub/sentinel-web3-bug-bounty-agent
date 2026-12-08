@@ -26,8 +26,10 @@ DOMAIN_RE = re.compile(
 CHAIN_NAMES = {
     "ethereum": 1, "mainnet": 1, "optimism": 10, "bnb": 56, "bsc": 56,
     "polygon": 137, "base": 8453, "arbitrum": 42161, "avalanche": 43114,
-    "sepolia": 11155111,
+    "sepolia": 11155111, "solana": 900001, "solana-devnet": 900002,
 }
+SOLANA_CHAIN_ID = 900001
+SOLANA_ADDRESS_RE = re.compile(r"^[1-9A-HJ-NP-Za-km-z]{32,44}$")
 
 
 class ScopeViolation(Exception):
@@ -41,8 +43,14 @@ class ContractScope:
     label: str = ""
 
     def __post_init__(self) -> None:
-        self.address = self.address.strip().lower()
-        if not ADDRESS_RE.match(self.address):
+        raw = self.address.strip()
+        if ADDRESS_RE.match(raw):
+            self.address = raw.lower()
+        elif SOLANA_ADDRESS_RE.match(raw):
+            self.address = raw  # base58 is case sensitive
+            if self.chain_id is None:
+                self.chain_id = SOLANA_CHAIN_ID
+        else:
             raise ValueError(f"invalid contract address: {self.address!r}")
 
 
@@ -55,6 +63,10 @@ class Scope:
     contracts: list[ContractScope] = field(default_factory=list)
     chain_ids: list[int] = field(default_factory=list)
     known_issues: list[str] = field(default_factory=list)
+    platform: str = "generic"
+    rewards: dict[str, Any] = field(default_factory=dict)
+    rules: dict[str, Any] = field(default_factory=dict)
+    solana_programs: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.domains = [_norm_domain(d) for d in self.domains]
@@ -64,6 +76,11 @@ class Scope:
             if c.chain_id is not None and c.chain_id not in self.chain_ids:
                 self.chain_ids.append(c.chain_id)
         self.chain_ids.sort()
+        for prog in self.solana_programs:
+            if not any(c.address == prog for c in self.contracts):
+                self.contracts.append(ContractScope(prog, SOLANA_CHAIN_ID, "solana program"))
+        if self.solana_programs and SOLANA_CHAIN_ID not in self.chain_ids:
+            self.chain_ids.append(SOLANA_CHAIN_ID); self.chain_ids.sort()
 
     # -- enforcement -----------------------------------------------------
     def is_domain_in_scope(self, host_or_url: str) -> bool:
@@ -78,8 +95,9 @@ class Scope:
         return int(chain_id) in self.chain_ids
 
     def is_contract_in_scope(self, address: str, chain_id: int | None = None) -> bool:
-        addr = address.strip().lower()
-        if not ADDRESS_RE.match(addr):
+        raw = address.strip()
+        addr = raw.lower() if ADDRESS_RE.match(raw) else raw
+        if not (ADDRESS_RE.match(addr) or SOLANA_ADDRESS_RE.match(addr)):
             return False
         for c in self.contracts:
             if c.address != addr:
@@ -87,6 +105,12 @@ class Scope:
             if chain_id is None or c.chain_id is None or c.chain_id == int(chain_id):
                 return True
         return False
+
+    def is_url_in_scope(self, url: str) -> bool:
+        return self.is_domain_in_scope(url)
+
+    def require_url(self, url: str) -> str:
+        return self.require_domain(url)
 
     def require_domain(self, host_or_url: str) -> str:
         if not self.is_domain_in_scope(host_or_url):
@@ -115,6 +139,10 @@ class Scope:
             ],
             "chain_ids": list(self.chain_ids),
             "known_issues": list(self.known_issues),
+            "platform": self.platform,
+            "rewards": dict(self.rewards),
+            "rules": dict(self.rules),
+            "solana_programs": list(self.solana_programs),
         }
 
 
@@ -190,14 +218,45 @@ def _scope_from_mapping(data: dict[str, Any]) -> Scope:
     if isinstance(exclusions, dict):
         exclusions = exclusions.get("domains") or []
     chains = data.get("chain_ids") or data.get("chains") or []
+    domains = [str(d) for d in (data.get("domains") or [])]
+    solana_programs = [str(x) for x in (data.get("solana_programs") or [])]
+    # Platform asset lists: Immunefi assets, HackenProof scope/targets.
+    for key in ("assets", "scope", "targets", "in_scope"):
+        for item in data.get(key) or []:
+            if isinstance(item, str):
+                if ADDRESS_RE.match(item.strip()):
+                    contracts.append(ContractScope(item))
+                elif SOLANA_ADDRESS_RE.match(item.strip()) and "." not in item:
+                    solana_programs.append(item.strip())
+                else:
+                    domains.append(item)
+            elif isinstance(item, dict):
+                if item.get("out_of_scope") or str(item.get("type","")).lower() == "out_of_scope":
+                    continue
+                url = item.get("url") or item.get("domain") or item.get("host")
+                addr = item.get("address") or item.get("contract")
+                chain = item.get("chain_id", item.get("chain"))
+                if addr:
+                    contracts.append(ContractScope(str(addr), _chain_id(chain) if chain is not None else None, str(item.get("label",""))))
+                elif url:
+                    if ADDRESS_RE.match(str(url).strip()):
+                        contracts.append(ContractScope(str(url)))
+                    else:
+                        domains.append(str(url))
+    rewards = data.get("rewards") or data.get("reward_tiers") or {}
+    rules = data.get("rules") or data.get("program_rules") or {}
     return Scope(
         name=str(data.get("name", "unnamed")),
         protocol_type=str(data.get("protocol_type", data.get("type", "generic"))).lower(),
-        domains=[str(d) for d in (data.get("domains") or [])],
+        domains=domains,
         excluded_domains=[str(d) for d in exclusions],
         contracts=contracts,
         chain_ids=[_chain_id(c) for c in chains],
         known_issues=[str(k) for k in (data.get("known_issues") or [])],
+        platform=str(data.get("platform", "generic")).lower(),
+        rewards=rewards if isinstance(rewards, dict) else {"tiers": rewards},
+        rules=rules if isinstance(rules, dict) else {"notes": rules},
+        solana_programs=solana_programs,
     )
 
 
@@ -218,6 +277,10 @@ def _parse_plain(text: str) -> Scope:
             scope.domains.append(line.split(":", 1)[1].strip())
         elif low.startswith("chain:"):
             scope.chain_ids.append(_chain_id(line.split(":", 1)[1].strip()))
+        elif low.startswith(("solana:", "program:")):
+            scope.solana_programs.append(line.split(":", 1)[1].strip())
+        elif low.startswith("platform:"):
+            scope.platform = line.split(":", 1)[1].strip().lower()
         elif low.startswith("contract:"):
             rest = line.split(":", 1)[1].strip()
             scope.contracts.append(_parse_contract_token(rest))

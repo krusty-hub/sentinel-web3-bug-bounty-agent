@@ -1,4 +1,4 @@
-"""Shared data models for SENTINEL v1."""
+"""Shared data models for SENTINEL."""
 
 from __future__ import annotations
 
@@ -24,6 +24,10 @@ class Finding:
     poc_steps: list[str] = field(default_factory=list)
     detector: str = ""
     status: str = "unvalidated"
+    vuln_class: str = ""
+    impact_usd: float | None = None
+    platform_severity: str = ""
+    metadata: dict[str, Any] = field(default_factory=dict)
     id: int | None = None
 
     def __post_init__(self) -> None:

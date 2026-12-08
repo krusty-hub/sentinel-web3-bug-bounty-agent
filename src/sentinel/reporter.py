@@ -25,6 +25,11 @@ _PLATFORMS = {
         "impact": "Impact", "poc": "Proof of Concept (PoC)",
         "fix": "Recommended Fix",
     },
+    "sherlock": {
+        "summary": "Summary", "detail": "Vulnerability Detail",
+        "impact": "Impact", "poc": "Proof of Concept",
+        "fix": "Recommended Fix",
+    },
     "hackerone": {
         "summary": "Summary", "detail": "Vulnerability Details",
         "impact": "Impact", "poc": "Steps To Reproduce",
@@ -86,4 +91,13 @@ def generate_report(finding: Finding, platform: str = "generic",
 ## {h['fix']}
 
 {finding.remediation or 'No remediation recorded.'}
+
+## Supporting Evidence
+
+- Component: {finding.component}
+- Detector: {finding.detector or 'manual'}
+- Confidence: {finding.confidence:.2f}
+- Impact quantified: {finding.impact_usd if finding.impact_usd is not None else 'not quantified'} USD
+- Platform severity: {finding.platform_severity or finding.severity}
+- Evidence: {finding.evidence or 'See proof of concept.'}
 """

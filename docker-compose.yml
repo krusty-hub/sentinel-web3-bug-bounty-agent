@@ -1,0 +1,45 @@
+# SENTINEL self-hosting stack.
+# All agent egress goes through the scope egress proxy, which only allows
+# hosts present in the scope file mounted at /data/scope.json. Requests to
+# out-of-scope hosts are refused at the network layer and logged.
+services:
+  egress-proxy:
+    build: .
+    entrypoint: ["python", "-m", "sentinel.egress_proxy"]
+    environment:
+      SENTINEL_SCOPE: /data/scope.json
+      SENTINEL_PROXY_PORT: "8080"
+      SENTINEL_PROXY_HOST: "0.0.0.0"
+    volumes:
+      - ./data:/data:ro
+    networks:
+      - egress
+      - internal
+
+  sentinel:
+    build: .
+    depends_on:
+      - egress-proxy
+    environment:
+      HTTP_PROXY: http://egress-proxy:8080
+      HTTPS_PROXY: http://egress-proxy:8080
+      ETHERSCAN_API_KEY: ${ETHERSCAN_API_KEY:-}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      SHODAN_API_KEY: ${SHODAN_API_KEY:-}
+      CENSYS_API_ID: ${CENSYS_API_ID:-}
+      CENSYS_API_SECRET: ${CENSYS_API_SECRET:-}
+      SECURITYTRAILS_API_KEY: ${SECURITYTRAILS_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      SENTINEL_LLM_BACKEND: ${SENTINEL_LLM_BACKEND:-}
+      OLLAMA_HOST: ${OLLAMA_HOST:-}
+    volumes:
+      - ./data:/data
+    networks:
+      - internal
+    command: ["dashboard", "--db", "/data/sentinel.db"]
+
+networks:
+  internal:
+    internal: true
+  egress:

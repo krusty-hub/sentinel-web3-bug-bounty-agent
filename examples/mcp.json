@@ -1,0 +1,1 @@
+{"servers":{"browser":{"command":["npx","-y","@playwright/mcp"]},"burp":{"command":["java","-jar","burp-mcp.jar"],"note":"Burp Suite Pro MCP server, requires a Burp Pro license"},"etherscan":{"command":["npx","-y","etherscan-mcp-server"],"env":{"ETHERSCAN_API_KEY":""}},"foundry":{"command":["npx","-y","foundry-mcp-server"]}}}

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -44,6 +45,22 @@ CREATE TABLE IF NOT EXISTS findings (
     status TEXT NOT NULL DEFAULT 'unvalidated',
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS tasks (
+    id INTEGER PRIMARY KEY, phase TEXT NOT NULL, agent TEXT NOT NULL,
+    title TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued',
+    detail TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS costs (
+    id INTEGER PRIMARY KEY, ts TEXT NOT NULL, phase TEXT NOT NULL,
+    kind TEXT NOT NULL, amount REAL NOT NULL DEFAULT 0, detail TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS human_review (
+    id INTEGER PRIMARY KEY, finding_id INTEGER, reason TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending', created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS kv (
+    key TEXT PRIMARY KEY, value TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS audit_log (
     id INTEGER PRIMARY KEY,
     ts TEXT NOT NULL,
@@ -63,10 +80,34 @@ class TIG:
 
     def __init__(self, path: str | Path = ":memory:") -> None:
         self.path = str(path)
-        self.conn = sqlite3.connect(self.path)
+        self.conn = sqlite3.connect(self.path, check_same_thread=False)
+        self._lock = threading.RLock()
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(_SCHEMA)
+        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(findings)")}
+        for col, ddl in (("vuln_class", "TEXT NOT NULL DEFAULT ''"),
+                         ("impact_usd", "REAL"),
+                         ("platform_severity", "TEXT NOT NULL DEFAULT ''"),
+                         ("metadata", "TEXT NOT NULL DEFAULT '{}'")):
+            if col not in cols:
+                self.conn.execute(f"ALTER TABLE findings ADD COLUMN {col} {ddl}")
         self.conn.commit()
+        self._wrap_locked()
+
+    def _wrap_locked(self) -> None:
+        # Parallel hunters share one TIG; serialize all public operations.
+        for name in ("add_node", "get_node", "list_nodes", "add_edge",
+                     "neighbors", "add_finding", "get_finding",
+                     "list_findings", "set_finding_status", "update_finding",
+                     "audit", "audit_entries", "add_task", "set_task_status",
+                     "list_tasks", "record_cost", "cost_summary",
+                     "enqueue_review", "list_review", "resolve_review",
+                     "kv_set", "kv_get", "export_graphml", "export"):
+            original = getattr(self, name)
+            def locked(*args, _orig=original, **kwargs):
+                with self._lock:
+                    return _orig(*args, **kwargs)
+            setattr(self, name, locked)
 
     def close(self) -> None:
         self.conn.close()
@@ -134,13 +175,16 @@ class TIG:
         cur = self.conn.execute(
             "INSERT INTO findings(title, severity, cwe, component, root_cause,"
             " description, impact, remediation, confidence, evidence,"
-            " poc_evidence, poc_steps, detector, status, created_at)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " poc_evidence, poc_steps, detector, status, created_at,"
+            " vuln_class, impact_usd, platform_severity, metadata)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (finding.title, finding.severity, finding.cwe, finding.component,
              finding.root_cause, finding.description, finding.impact,
              finding.remediation, finding.confidence, finding.evidence,
              finding.poc_evidence, json.dumps(finding.poc_steps),
-             finding.detector, finding.status, _now()),
+             finding.detector, finding.status, _now(), finding.vuln_class,
+             finding.impact_usd, finding.platform_severity,
+             json.dumps(finding.metadata)),
         )
         self.conn.commit()
         finding.id = int(cur.lastrowid)
@@ -178,6 +222,9 @@ class TIG:
             poc_evidence=row["poc_evidence"],
             poc_steps=json.loads(row["poc_steps"]),
             detector=row["detector"], status=row["status"],
+            vuln_class=row["vuln_class"] or "", impact_usd=row["impact_usd"],
+            platform_severity=row["platform_severity"] or "",
+            metadata=json.loads(row["metadata"] or "{}"),
         )
 
     # -- audit -------------------------------------------------------------
@@ -193,6 +240,87 @@ class TIG:
             "SELECT * FROM audit_log ORDER BY id").fetchall()
         return [dict(r) for r in rows]
 
+    def update_finding(self, finding: Finding) -> None:
+        if finding.id is None:
+            raise ValueError("finding has no id")
+        self.conn.execute(
+            "UPDATE findings SET severity=?, confidence=?, evidence=?,"
+            " poc_evidence=?, poc_steps=?, status=?, impact_usd=?,"
+            " platform_severity=?, metadata=? WHERE id=?",
+            (finding.severity, finding.confidence, finding.evidence,
+             finding.poc_evidence, json.dumps(finding.poc_steps), finding.status,
+             finding.impact_usd, finding.platform_severity,
+             json.dumps(finding.metadata), finding.id))
+        self.conn.commit()
+
+    # -- tasks / costs / review / kv --------------------------------------
+    def add_task(self, phase: str, agent: str, title: str, detail: str = "") -> int:
+        cur = self.conn.execute(
+            "INSERT INTO tasks(phase,agent,title,detail,created_at,updated_at)"
+            " VALUES(?,?,?,?,?,?)", (phase, agent, title, detail, _now(), _now()))
+        self.conn.commit(); return int(cur.lastrowid)
+
+    def set_task_status(self, task_id: int, status: str, detail: str = "") -> None:
+        self.conn.execute("UPDATE tasks SET status=?, detail=?, updated_at=? WHERE id=?",
+                          (status, detail, _now(), task_id)); self.conn.commit()
+
+    def list_tasks(self) -> list[dict[str, Any]]:
+        return [dict(r) for r in self.conn.execute("SELECT * FROM tasks ORDER BY id")]
+
+    def record_cost(self, phase: str, kind: str, amount: float, detail: str = "") -> None:
+        self.conn.execute("INSERT INTO costs(ts,phase,kind,amount,detail) VALUES(?,?,?,?,?)",
+                          (_now(), phase, kind, float(amount), detail)); self.conn.commit()
+
+    def cost_summary(self) -> dict[str, Any]:
+        rows = self.conn.execute(
+            "SELECT phase, kind, SUM(amount) AS total, COUNT(*) AS n FROM costs"
+            " GROUP BY phase, kind ORDER BY phase, kind").fetchall()
+        total = self.conn.execute("SELECT COALESCE(SUM(amount),0) FROM costs").fetchone()[0]
+        return {"total_usd": round(float(total), 6),
+                "by_phase_kind": [dict(r) for r in rows]}
+
+    def enqueue_review(self, finding_id: int | None, reason: str) -> int:
+        cur = self.conn.execute(
+            "INSERT INTO human_review(finding_id,reason,created_at) VALUES(?,?,?)",
+            (finding_id, reason, _now())); self.conn.commit(); return int(cur.lastrowid)
+
+    def list_review(self, status: str = "pending") -> list[dict[str, Any]]:
+        return [dict(r) for r in self.conn.execute(
+            "SELECT * FROM human_review WHERE status=? ORDER BY id", (status,))]
+
+    def resolve_review(self, review_id: int, status: str = "approved") -> None:
+        self.conn.execute("UPDATE human_review SET status=? WHERE id=?", (status, review_id))
+        self.conn.commit()
+
+    def kv_set(self, key: str, value: Any) -> None:
+        self.conn.execute("INSERT INTO kv(key,value) VALUES(?,?)"
+                          " ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                          (key, json.dumps(value))); self.conn.commit()
+
+    def kv_get(self, key: str, default: Any = None) -> Any:
+        row = self.conn.execute("SELECT value FROM kv WHERE key=?", (key,)).fetchone()
+        return json.loads(row[0]) if row else default
+
+    def export_graphml(self) -> str:
+        from xml.sax.saxutils import escape, quoteattr
+        nodes = self.list_nodes()
+        edges = self.conn.execute("SELECT * FROM edges ORDER BY id").fetchall()
+        lines = ['<?xml version="1.0" encoding="UTF-8"?>',
+                 '<graphml xmlns="http://graphml.graphdrawing.org/xmlns">',
+                 '<key id="kind" for="node" attr.name="kind" attr.type="string"/>',
+                 '<key id="key" for="node" attr.name="key" attr.type="string"/>',
+                 '<key id="ekind" for="edge" attr.name="kind" attr.type="string"/>',
+                 '<graph id="tig" edgedefault="directed">']
+        for n in nodes:
+            lines.append(f'<node id="n{n["id"]}">'
+                         f'<data key="kind">{escape(n["kind"])}</data>'
+                         f'<data key="key">{escape(n["key"])}</data></node>')
+        for e in edges:
+            lines.append(f'<edge id="e{e["id"]}" source="n{e["src"]}" target="n{e["dst"]}">'
+                         f'<data key="ekind">{escape(e["kind"])}</data></edge>')
+        lines += ['</graph>', '</graphml>']
+        return "\n".join(lines) + "\n"
+
     def export(self) -> dict[str, Any]:
         edges = self.conn.execute("SELECT * FROM edges ORDER BY id").fetchall()
         return {
@@ -204,4 +332,7 @@ class TIG:
             ],
             "findings": [f.to_dict() for f in self.list_findings()],
             "audit_log": self.audit_entries(),
+            "tasks": self.list_tasks(),
+            "costs": self.cost_summary(),
+            "human_review": self.list_review(),
         }

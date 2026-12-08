@@ -4,15 +4,26 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sentinel"
-version = "1.0.0"
-description = "Scope-safe Web3 bug bounty analysis foundation (stdlib only)"
+version = "2.0.0"
+description = "SENTINEL: multi-agent Web3 bug bounty researcher with scope enforcement, TIG memory, Web2 and Web3 hunters, validation gate, and platform reporting. Stdlib-only core."
 readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "MIT" }
 dependencies = []
 
+[project.optional-dependencies]
+# Optional external tooling is detected at runtime; none of it is required
+# for the core. These extras only pull Python-side helpers if an operator
+# wants them.
+slither = ["slither-analyzer"]
+playwright = ["playwright"]
+
 [project.scripts]
 sentinel = "sentinel.cli:main"
+sentinel-egress-proxy = "sentinel.egress_proxy:main"
+
+[project.entry-points."sentinel.detectors"]
+# Third-party detector plugins register here.
 
 [tool.setuptools.packages.find]
 where = ["src"]

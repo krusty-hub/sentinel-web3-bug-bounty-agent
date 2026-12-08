@@ -7,3 +7,5 @@ dist/
 *.db
 sentinel-demo/
 .DS_Store
+data/
+.env

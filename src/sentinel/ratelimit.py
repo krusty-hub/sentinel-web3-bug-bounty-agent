@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import random
 import time
 from collections.abc import Callable
 
@@ -17,6 +18,8 @@ class RateLimiter:
         min_interval: float = 1.0,
         clock: Callable[[], float] = time.monotonic,
         sleeper: Callable[[float], None] = time.sleep,
+        jitter: float = 0.0,
+        rng: random.Random | None = None,
     ) -> None:
         if min_interval < 0:
             raise ValueError("min_interval must be >= 0")
@@ -24,6 +27,8 @@ class RateLimiter:
         self._clock = clock
         self._sleeper = sleeper
         self._last: dict[str, float] = {}
+        self.jitter = max(0.0, jitter)
+        self._rng = rng or random.Random()
 
     def wait(self, key: str = "default") -> float:
         """Block until allowed for ``key``; return seconds waited."""
@@ -31,7 +36,8 @@ class RateLimiter:
         last = self._last.get(key)
         waited = 0.0
         if last is not None:
-            remaining = self.min_interval - (now - last)
+            interval = self.min_interval + (self._rng.uniform(0, self.jitter) if self.jitter else 0.0)
+            remaining = interval - (now - last)
             if remaining > 0:
                 self._sleeper(remaining)
                 waited = remaining
@@ -47,3 +53,8 @@ class RateLimiter:
             return False
         self._last[key] = now
         return True
+
+
+    # Alias used by HTTP clients.
+    def acquire(self, key: str = "default") -> float:
+        return self.wait(key)

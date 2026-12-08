@@ -1,0 +1,501 @@
+"""The eight SENTINEL agents.
+
+Agents never call each other. Each reads inputs and prior state from the
+Target Intelligence Graph (TIG) and writes results back to the TIG. The
+Orchestrator is the only component that sequences them.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .dedupe import find_duplicates
+from .hypotheses import seed_hypotheses
+from .models import Finding
+from .scope import Scope
+from .secrets import classify_bundle
+from .solidity import analyze_solidity
+from .tig import TIG
+from .validator import validate
+
+
+@dataclass
+class EngagementContext:
+    scope: Scope
+    tig: TIG
+    inputs: dict[str, Any] = field(default_factory=dict)
+    config: dict[str, Any] = field(default_factory=dict)
+    http: Any = None  # sentinel.http_client.HttpClient or compatible
+
+    def audit(self, actor: str, action: str, detail: str = "") -> None:
+        self.tig.audit(actor, action, detail)
+
+
+def _finding_from_dict(data: dict[str, Any]) -> Finding:
+    allowed = set(Finding.__dataclass_fields__)  # type: ignore[attr-defined]
+    clean = {k: v for k, v in data.items() if k in allowed and k != "id"}
+    clean.setdefault("cwe", "CWE-693")
+    clean.setdefault("component", "unknown")
+    clean.setdefault("root_cause", clean.get("title", "unspecified"))
+    return Finding(**clean)
+
+
+def _store_findings(ctx: EngagementContext, actor: str,
+                    findings: list[Finding]) -> list[int]:
+    ids: list[int] = []
+    existing = ctx.tig.list_findings()
+    for finding in findings:
+        dupes = find_duplicates(finding, ctx.tig)
+        if dupes:
+            finding.status = "duplicate"
+            finding.metadata["duplicate_of"] = [d[0].id for d in dupes]
+            finding.metadata["duplicate_scores"] = [d[1] for d in dupes]
+        fid = ctx.tig.add_finding(finding)
+        node = ctx.tig.add_node("finding", str(fid),
+                                {"title": finding.title, "severity": finding.severity,
+                                 "detector": finding.detector})
+        target = ctx.tig.add_node("target", ctx.scope.name, {})
+        ctx.tig.add_edge(target, node, "has_finding")
+        ids.append(fid)
+        existing.append(finding)
+    ctx.audit(actor, "findings_stored", f"{len(ids)} findings")
+    return ids
+
+
+class ReconAgent:
+    name = "recon"
+
+    def run(self, ctx: EngagementContext) -> dict[str, Any]:
+        ctx.audit(self.name, "phase_started", ctx.scope.name)
+        sheet: dict[str, Any]
+        try:
+            from .intel import build_intelligence_sheet
+            clients = ctx.inputs.get("recon_clients") or {}
+            result = build_intelligence_sheet(
+                ctx.scope, clients=clients,
+                local_inputs=ctx.inputs.get("local_inputs") or {})
+            sheet = result.to_dict() if hasattr(result, "to_dict") else dict(result)
+        except Exception as exc:  # recon sources must never kill the engagement
+            sheet = {"name": ctx.scope.name, "domains": ctx.scope.domains,
+                     "contracts": [c.address for c in ctx.scope.contracts],
+                     "sources": {"intel": f"error: {exc}"}}
+        hypotheses = [h.to_dict() for h in seed_hypotheses(ctx.scope.protocol_type)]
+        sheet.setdefault("attack_hypotheses", hypotheses)
+        ctx.tig.kv_set("intelligence_sheet", sheet)
+        ctx.tig.add_node("target", ctx.scope.name,
+                         {"protocol_type": ctx.scope.protocol_type,
+                          "domains": ctx.scope.domains})
+        for domain in ctx.scope.domains:
+            node = ctx.tig.add_node("domain", domain, {})
+            target = ctx.tig.add_node("target", ctx.scope.name, {})
+            ctx.tig.add_edge(target, node, "has_domain")
+        for contract in ctx.scope.contracts:
+            node = ctx.tig.add_node("contract", contract.address,
+                                    {"chain_id": contract.chain_id,
+                                     "label": contract.label})
+            target = ctx.tig.add_node("target", ctx.scope.name, {})
+            ctx.tig.add_edge(target, node, "has_contract")
+        ctx.audit(self.name, "intelligence_sheet_written",
+                  f"{len(hypotheses)} hypotheses seeded")
+        return {"intelligence_sheet": sheet, "hypotheses": hypotheses}
+
+
+class MapperAgent:
+    name = "mapper"
+
+    def run(self, ctx: EngagementContext) -> dict[str, Any]:
+        ctx.audit(self.name, "phase_started", ctx.scope.name)
+        surface: dict[str, Any] = {"endpoints": [], "functions": [], "routes": [],
+                                   "roles": [], "websockets": [], "third_party": {}}
+        try:
+            from . import mapper as mapper_mod
+            js_texts = []
+            for js in ctx.inputs.get("js_bundles") or []:
+                text = js["text"] if isinstance(js, dict) else str(js)
+                js_texts.append(text)
+                extracted = mapper_mod.extract_js_surface(text)
+                surface["routes"].extend(extracted.get("routes") or [])
+                surface["routes"].extend(extracted.get("api_paths") or [])
+                surface["roles"].extend(extracted.get("roles") or [])
+                surface["websockets"].extend(extracted.get("websockets") or [])
+                for key, values in (extracted.get("third_party") or {}).items():
+                    surface["third_party"].setdefault(key, []).extend(values)
+                surface.setdefault("env_vars", []).extend(
+                    extracted.get("env_vars") or [])
+            if ctx.inputs.get("openapi"):
+                surface["endpoints"].extend(
+                    mapper_mod.parse_openapi(ctx.inputs["openapi"]))
+            if js_texts:
+                surface["auth_flows"] = mapper_mod.extract_auth_flows(js_texts)
+            for domain in ctx.scope.domains:
+                if "." in domain and not domain.replace(".", "").isdigit():
+                    surface.setdefault("subdomain_permutations", []).extend(
+                        mapper_mod.subdomain_permutations(domain.lstrip("*."))[:50])
+            for name, source in (ctx.inputs.get("solidity") or {}).items():
+                mapped = mapper_mod.map_solidity_surface(source)
+                surface.setdefault("contracts", []).append(
+                    {"name": name, **mapped})
+            if ctx.inputs.get("abi"):
+                abi_map = mapper_mod.map_abi(ctx.inputs["abi"])
+                surface["abi"] = abi_map
+                surface["functions"].extend(abi_map.get("functions") or [])
+            if ctx.inputs.get("graphql_url") and ctx.http is not None \
+                    and ctx.inputs.get("authorized_active"):
+                client = mapper_mod.GraphQLClient(
+                    ctx.http, ctx.inputs["graphql_url"], ctx.scope)
+                surface["graphql"] = client.introspect()
+        except Exception as exc:
+            surface["error"] = str(exc)
+        ctx.tig.kv_set("surface_map", surface)
+        for endpoint in surface.get("endpoints", []):
+            key = f"{endpoint.get('method', 'GET')} {endpoint.get('path', '')}"
+            node = ctx.tig.add_node("endpoint", key, endpoint)
+            target = ctx.tig.add_node("target", ctx.scope.name, {})
+            ctx.tig.add_edge(target, node, "has_endpoint")
+        ctx.audit(self.name, "surface_map_written",
+                  f"{len(surface.get('endpoints', []))} endpoints, "
+                  f"{len(surface.get('routes', []))} routes")
+        return {"surface_map": surface}
+
+
+class Web2HunterAgent:
+    name = "web2_hunter"
+
+    def run(self, ctx: EngagementContext) -> dict[str, Any]:
+        ctx.audit(self.name, "phase_started", ctx.scope.name)
+        findings: list[Finding] = []
+        for bundle in ctx.inputs.get("js_bundles") or []:
+            text = bundle["text"] if isinstance(bundle, dict) else str(bundle)
+            label = bundle.get("name", "bundle") if isinstance(bundle, dict) else "bundle"
+            for hit in classify_bundle(text):
+                if hit.classification != "secret":
+                    continue
+                findings.append(Finding(
+                    title=f"Secret material exposed in JS bundle ({hit.kind})",
+                    severity="high", cwe="CWE-798", component=label,
+                    root_cause=f"{hit.kind} shipped to the browser in {label}",
+                    description="A credential classified as secret is present in "
+                                "client-side code. It was not used.",
+                    impact="Anyone can extract and abuse the credential.",
+                    remediation="Move the credential server-side, rotate it, and "
+                                "ship only publishable keys to the browser.",
+                    confidence=hit.confidence,
+                    evidence=f"{hit.kind} at line {hit.line}: {hit.redacted}",
+                    detector="bundle_secret_classifier", vuln_class="secret_exposure"))
+        active_results: list[dict[str, Any]] = []
+        if ctx.inputs.get("authorized_active") and ctx.inputs.get("base_url") \
+                and ctx.http is not None:
+            active_results = self._active(ctx, findings)
+        elif ctx.inputs.get("base_url"):
+            ctx.audit(self.name, "active_tests_skipped",
+                      "authorized_active flag not set")
+        ids = _store_findings(ctx, self.name, findings)
+        return {"finding_ids": ids, "active_results": active_results}
+
+    def _active(self, ctx: EngagementContext,
+                findings: list[Finding]) -> list[dict[str, Any]]:
+        from . import web2 as web2_mod
+        results: list[dict[str, Any]] = []
+        base = ctx.inputs["base_url"]
+        raw_sessions = ctx.inputs.get("sessions") or {}
+        sessions = {}
+        for key, value in raw_sessions.items():
+            if isinstance(value, web2_mod.Session):
+                sessions[key] = value
+            elif isinstance(value, dict):
+                sessions[key] = web2_mod.Session(
+                    name=value.get("name", key),
+                    headers=value.get("headers") or {},
+                    cookies=value.get("cookies") or {})
+        endpoints = []
+        for spec in ctx.inputs.get("endpoint_specs") or []:
+            if isinstance(spec, web2_mod.EndpointSpec):
+                endpoints.append(spec)
+            elif isinstance(spec, dict):
+                endpoints.append(web2_mod.EndpointSpec(
+                    method=spec.get("method", "GET"),
+                    path_template=spec.get("path_template") or spec.get("path", "/"),
+                    kind=spec.get("kind", "bola"),
+                    owner_marker=spec.get("owner_marker")))
+        bola_specs = [e for e in endpoints if e.kind == "bola"]
+        bfla_specs = [e for e in endpoints if e.kind == "bfla"]
+        if bola_specs and "a" in sessions and "b" in sessions:
+            tester = web2_mod.BolaTester(ctx.http, ctx.scope, sessions["a"],
+                                         sessions["b"],
+                                         ctx.inputs.get("resource_ids_a") or [])
+            for result in tester.run(base, bola_specs, authorized=True):
+                results.append(_result_dict(result))
+                _append_result_finding(findings, result, "bola")
+        if bfla_specs and ("b" in sessions or "low" in sessions):
+            tester = web2_mod.BflaTester(ctx.http, ctx.scope,
+                                         sessions.get("low") or sessions["b"])
+            for result in tester.run(base, bfla_specs, authorized=True):
+                results.append(_result_dict(result))
+                _append_result_finding(findings, result, "bfla")
+        cors = web2_mod.CorsTester(ctx.http, ctx.scope)
+        for result in _as_list(cors.run(base, authorized=True)):
+            results.append(_result_dict(result))
+            _append_result_finding(findings, result, "cors")
+        debug = web2_mod.DebugPathChecker(ctx.http, ctx.scope)
+        for result in _as_list(debug.run(base, authorized=True)):
+            results.append(_result_dict(result))
+            _append_result_finding(findings, result, "debug_exposure")
+        ctx.audit(self.name, "active_tests_complete", f"{len(results)} checks")
+        return results
+
+
+def _as_list(value: Any) -> list[Any]:
+    return value if isinstance(value, list) else [value]
+
+
+def _result_dict(result: Any) -> dict[str, Any]:
+    if isinstance(result, dict):
+        return result
+    if hasattr(result, "__dict__"):
+        return {k: v for k, v in vars(result).items() if k != "finding"}
+    return {"result": str(result)}
+
+
+def _append_result_finding(findings: list[Finding], result: Any,
+                           vuln_class: str) -> None:
+    verdict = result.get("verdict") if isinstance(result, dict) \
+        else getattr(result, "verdict", None)
+    if verdict != "confirmed":
+        return
+    data = result.get("finding") if isinstance(result, dict) \
+        else getattr(result, "finding", None)
+    evidence = result.get("evidence") if isinstance(result, dict) \
+        else getattr(result, "evidence", {})
+    if isinstance(data, Finding):
+        finding = data
+    elif isinstance(data, dict) and data:
+        finding = _finding_from_dict(data)
+    else:
+        endpoint = result.get("endpoint", "endpoint") if isinstance(result, dict) \
+            else getattr(result, "endpoint", "endpoint")
+        finding = Finding(
+            title=f"Confirmed {vuln_class} issue at {endpoint}",
+            severity="high", cwe="CWE-862", component=str(endpoint),
+            root_cause=f"Active {vuln_class} test confirmed against operator "
+                       "owned accounts",
+            confidence=0.9, detector=f"web2_{vuln_class}", vuln_class=vuln_class)
+    finding.confidence = max(finding.confidence, 0.9)
+    finding.poc_evidence = finding.poc_evidence or json.dumps(evidence, default=str)[:4000]
+    finding.poc_steps = finding.poc_steps or [
+        "Use two operator owned test accounts (A and B).",
+        "Replay the captured request from account B against account A resource.",
+        "Observe the confirmed response in the captured evidence."]
+    finding.vuln_class = finding.vuln_class or vuln_class
+    findings.append(finding)
+
+
+class Web3HunterAgent:
+    name = "web3_hunter"
+
+    def run(self, ctx: EngagementContext) -> dict[str, Any]:
+        ctx.audit(self.name, "phase_started", ctx.scope.name)
+        findings: list[Finding] = []
+        sources: dict[str, str] = ctx.inputs.get("solidity") or {}
+        tool_status: dict[str, Any] = {}
+        try:
+            from .contract_analysis import analyze_contracts, rank_hypotheses
+            findings.extend(analyze_contracts(sources))
+            ranked = rank_hypotheses(findings, ctx.inputs.get("tvl_usd") or 0.0,
+                                     ctx.inputs.get("bounty_cap_usd") or 0.0)
+            ctx.tig.kv_set("ranked_hypotheses",
+                           [{k: v for k, v in r.items() if k != "finding"}
+                            for r in ranked])
+        except Exception as exc:
+            ctx.audit(self.name, "contract_analysis_error", str(exc))
+            for name, source in sources.items():
+                findings.extend(analyze_solidity(source, component=name))
+        try:
+            from .tool_adapters import doctor
+            tool_status = {k: (v.to_dict() if hasattr(v, "to_dict") else v)
+                           for k, v in doctor().items()}
+            ctx.tig.kv_set("tool_status", tool_status)
+        except Exception as exc:
+            ctx.audit(self.name, "tool_doctor_error", str(exc))
+        llm_result = self._llm_layer(ctx, sources)
+        if llm_result.get("findings"):
+            findings.extend(llm_result["findings"])
+        ids = _store_findings(ctx, self.name, findings)
+        return {"finding_ids": ids, "tool_status": tool_status,
+                "llm": {k: v for k, v in llm_result.items() if k != "findings"}}
+
+    def _llm_layer(self, ctx: EngagementContext,
+                   sources: dict[str, str]) -> dict[str, Any]:
+        if not ctx.config.get("llm_enabled"):
+            return {"status": "disabled"}
+        try:
+            from .knowledge import knowledge_pack_text
+            from .llm import (CostTracker, LLMClient, build_reasoning_prompt,
+                              parse_llm_findings)
+            client = LLMClient()
+            sheet = ctx.tig.kv_get("intelligence_sheet", {})
+            prompt = build_reasoning_prompt(
+                sheet, {"contracts": list(sources),
+                        "source_excerpt": "\n".join(sources.values())[:12000]},
+                knowledge_pack_text(["owasp_sc_top10"]))
+            if isinstance(prompt, dict):
+                response = client.complete(prompt["system"], prompt["user"])
+            else:
+                response = client.complete(
+                    "Reply with a JSON array of findings only.", str(prompt))
+            if response.get("status") in ("unavailable", "error"):
+                ctx.audit(self.name, "llm_unavailable", response.get("detail", ""))
+                return response
+            tracker = CostTracker()
+            tracker.record("hunting", response.get("backend", ""),
+                           response.get("input_tokens", 0),
+                           response.get("output_tokens", 0),
+                           response.get("cost_usd", 0.0))
+            ctx.tig.record_cost("hunting", "llm", response.get("cost_usd", 0.0),
+                                response.get("model", ""))
+            return {"status": "ok", "cost_usd": response.get("cost_usd", 0.0),
+                    "findings": parse_llm_findings(response.get("text", ""))}
+        except Exception as exc:
+            ctx.audit(self.name, "llm_error", str(exc))
+            return {"status": "error", "detail": str(exc)}
+
+
+class ValidatorAgent:
+    name = "validator"
+
+    def run(self, ctx: EngagementContext) -> dict[str, Any]:
+        ctx.audit(self.name, "phase_started", ctx.scope.name)
+        decisions: dict[int, dict[str, Any]] = {}
+        poc_map: dict[str, Any] = ctx.inputs.get("poc_results") or {}
+        for finding in ctx.tig.list_findings():
+            if finding.status == "duplicate":
+                decisions[finding.id] = {"status": "discarded",
+                                         "reasons": ["duplicate root cause"]}
+                continue
+            poc = poc_map.get(str(finding.id)) or poc_map.get(finding.detector)
+            if poc is None and finding.poc_evidence.strip() and finding.poc_steps:
+                poc = {"passed": True, "evidence": finding.poc_evidence,
+                       "steps": finding.poc_steps,
+                       "source": "captured_evidence"}
+            if poc and poc.get("passed"):
+                finding.poc_evidence = finding.poc_evidence or str(
+                    poc.get("evidence", ""))
+                finding.poc_steps = finding.poc_steps or list(
+                    poc.get("steps", []))
+                finding.confidence = max(finding.confidence, 0.85)
+            try:
+                from .validation import ValidationGate, map_severity
+                gate = ValidationGate()
+                decision = gate.validate_finding(
+                    finding, poc_result=poc, duplicate=False)
+                status = decision.get("decision") if isinstance(decision, dict) \
+                    else getattr(decision, "decision", None) \
+                    or getattr(decision, "status", "parked")
+                reasons = decision.get("reasons", []) if isinstance(decision, dict) \
+                    else getattr(decision, "reasons", [])
+                platform = ctx.scope.platform or "immunefi"
+                mapped = map_severity(
+                    finding, platform if platform in
+                    ("immunefi", "hackenproof", "hackerone", "sherlock")
+                    else "immunefi",
+                    ctx.inputs.get("tvl_usd"), finding.impact_usd)
+                finding.platform_severity = (
+                    mapped.get("mapped", "") if isinstance(mapped, dict)
+                    else str(mapped))
+                finding.metadata["severity_mapping"] = mapped
+            except Exception:
+                gate_decision = validate(finding)
+                status = {"ready": "validated", "human_review": "human_review",
+                          "parked": "parked"}[gate_decision.status]
+                reasons = gate_decision.reasons
+            finding.status = status
+            ctx.tig.update_finding(finding)
+            if status == "human_review" or finding.severity == "critical":
+                ctx.tig.enqueue_review(finding.id, "; ".join(reasons) or status)
+            decisions[finding.id] = {"status": status, "reasons": reasons}
+        ctx.tig.kv_set("validation_decisions", {str(k): v for k, v in decisions.items()})
+        ctx.audit(self.name, "validation_complete", f"{len(decisions)} findings")
+        return {"decisions": decisions}
+
+
+class ReporterAgent:
+    name = "reporter"
+
+    def run(self, ctx: EngagementContext) -> dict[str, Any]:
+        from .reporter import generate_report
+        ctx.audit(self.name, "phase_started", ctx.scope.name)
+        platform = ctx.inputs.get("platform") or ctx.scope.platform or "generic"
+        if platform not in ("generic", "immunefi", "hackenproof", "hackerone",
+                            "sherlock"):
+            platform = "generic"
+        reports: dict[str, str] = {}
+        for finding in ctx.tig.list_findings():
+            if finding.status not in ("validated", "human_review", "ready"):
+                continue
+            report = generate_report(finding, platform=platform, allow_draft=True)
+            try:
+                from .submission import triager_simulation
+                issues = triager_simulation(report, finding.to_dict(), platform)
+                if issues:
+                    ctx.audit(self.name, "triager_issues",
+                              f"finding {finding.id}: {issues}")
+            except Exception:
+                pass
+            reports[str(finding.id)] = report
+            node = ctx.tig.add_node("report", str(finding.id),
+                                    {"platform": platform})
+            ctx.tig.add_edge(ctx.tig.add_node("finding", str(finding.id), {}),
+                             node, "reported_as")
+        ctx.tig.kv_set("reports", reports)
+        ctx.audit(self.name, "reports_written", f"{len(reports)} reports")
+        return {"reports": reports, "platform": platform}
+
+
+class MemoryAgent:
+    name = "memory"
+
+    def run(self, ctx: EngagementContext) -> dict[str, Any]:
+        ctx.audit(self.name, "phase_started", ctx.scope.name)
+        result: dict[str, Any] = {"remembered": 0, "similar": [], "links": []}
+        try:
+            from .memory_store import MemoryStore
+            path = ctx.config.get("memory_path") or ":memory:"
+            store = MemoryStore(path)
+            for finding in ctx.tig.list_findings():
+                if finding.status == "duplicate":
+                    continue
+                store.remember_finding(finding.to_dict(), ctx.scope.protocol_type,
+                                       outcome=finding.status)
+                result["remembered"] += 1
+                similar = store.search_similar(
+                    f"{finding.title} {finding.root_cause}", k=3)
+                for hit in similar:
+                    if hit.get("score", 0) > 0.5 and \
+                            hit.get("title") != finding.title:
+                        result["links"].append(
+                            {"finding_id": finding.id, "similar": hit})
+            store.record_fingerprint(ctx.scope.protocol_type,
+                                     {"name": ctx.scope.name,
+                                      "domains": ctx.scope.domains})
+            result["yield"] = store.bounty_yield()
+            ctx.tig.kv_set("memory_links", result["links"])
+        except Exception as exc:
+            result["error"] = str(exc)
+            ctx.audit(self.name, "memory_error", str(exc))
+        ctx.audit(self.name, "memory_complete",
+                  f"{result['remembered']} findings remembered")
+        return result
+
+
+AGENTS = {
+    "orchestrator": None,  # the Orchestrator itself, see orchestrator.py
+    "recon": ReconAgent,
+    "mapper": MapperAgent,
+    "web2_hunter": Web2HunterAgent,
+    "web3_hunter": Web3HunterAgent,
+    "validator": ValidatorAgent,
+    "reporter": ReporterAgent,
+    "memory": MemoryAgent,
+}

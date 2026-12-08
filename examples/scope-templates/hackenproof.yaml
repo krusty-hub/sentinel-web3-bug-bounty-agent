@@ -1,0 +1,15 @@
+name: example-hackenproof-program
+platform: hackenproof
+protocol_type: dex
+domains:
+  - example.com
+  - "*.example.com"
+excluded_domains:
+  - status.example.com
+contracts:
+  - address: "0x1111111111111111111111111111111111111111"
+    chain_id: 8453
+    label: Router
+chain_ids: [8453]
+known_issues:
+  - Floating pragma is informational only
