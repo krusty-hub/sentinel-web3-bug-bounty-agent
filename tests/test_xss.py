@@ -132,3 +132,22 @@ class TransportTests(unittest.TestCase):
             response = UrllibTransport()(
                 "GET", "https://example.com/", {}, None, 5)
         self.assertEqual(response.body, b"partial")
+
+
+class AgentScopeFilterTests(unittest.TestCase):
+    def test_out_of_scope_candidate_skipped_not_crash(self):
+        from sentinel.agents import EngagementContext, Web2HunterAgent
+        from sentinel.scope import Scope
+        from sentinel.tig import TIG
+        scope = Scope(name="t", domains=["example.com"])
+        with TIG(":memory:") as tig:
+            ctx = EngagementContext(
+                scope=scope, tig=tig,
+                inputs={"authorized_active": True, "xss_checks": True},
+                http=FakeClient("none"))
+            surface = {"xss_candidates": [
+                {"url": "https://other.example/search", "param": "q",
+                 "source": "link"}], "web_pages": [], "params": []}
+            results = Web2HunterAgent()._xss(ctx, [], surface)
+        self.assertEqual(results[0]["evidence"]["skipped"],
+                         "candidate out of scope")

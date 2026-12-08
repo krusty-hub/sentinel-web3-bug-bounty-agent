@@ -218,7 +218,13 @@ class MapperAgent:
             extracted = extract_html_surface(body, url)
             page.update({k: extracted[k] for k in
                          ("scripts", "links", "forms", "xss_candidates")})
-            surface["xss_candidates"].extend(extracted["xss_candidates"])
+            for candidate in extracted["xss_candidates"]:
+                if ctx.scope.is_url_in_scope(candidate["url"]):
+                    surface["xss_candidates"].append(candidate)
+                else:
+                    surface["excluded_web_urls"].append(
+                        {"url": candidate["url"],
+                         "reason": "candidate out of scope"})
             surface["dom_xss"]["sinks"].extend(extracted["dom_xss"]["sinks"])
             surface["dom_xss"]["sources"].extend(
                 extracted["dom_xss"]["sources"])
@@ -341,6 +347,15 @@ class Web2HunterAgent:
                     seen.add((url, param))
         results: list[dict[str, Any]] = []
         for candidate in candidates[:60]:
+            if not ctx.scope.is_url_in_scope(candidate["url"]):
+                results.append({
+                    "test": "reflected_xss_marker",
+                    "endpoint": candidate["url"], "verdict": "inconclusive",
+                    "evidence": {"param": candidate["param"],
+                                 "skipped": "candidate out of scope"},
+                    "finding": None,
+                    "candidate_source": candidate.get("source")})
+                continue
             result = tester.test(candidate["url"], candidate["param"],
                                  authorized=True)
             result["candidate_source"] = candidate.get("source")
