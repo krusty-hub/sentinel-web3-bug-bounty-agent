@@ -8,6 +8,7 @@ refuse to run without an explicit authorized flag.
 
 from __future__ import annotations
 
+import html
 import json
 import re
 import shutil
@@ -86,11 +87,29 @@ def _classify_env_var(name: str, secret_contexts: dict[str, str]) -> dict[str, A
             "source": "name_heuristic"}
 
 
+_PARAM_DENY = {
+    "null", "undefined", "true", "false", "invariant", "data", "url",
+    "display", "family", "dpl", "ray", "te", "pe", "ci", "ce",
+}
+_PARAM_DENY_PREFIXES = ("utm_", "__cf_", "amp;")
+
+
+def _plausible_param(name: str) -> bool:
+    low = name.lower()
+    return bool(
+        2 <= len(name) <= 40
+        and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", name)
+        and low not in _PARAM_DENY
+        and not low.startswith(_PARAM_DENY_PREFIXES))
+
+
 def extract_js_surface(js_text: str) -> dict[str, Any]:
+    js_text = html.unescape(js_text or "")
     """Extract routes, API paths, params, roles, and third parties."""
     routes: set[str] = set()
     api_paths: set[str] = set()
     params: set[str] = set()
+    param_routes: set[tuple[str, str]] = set()
     websockets: set[str] = set()
     third_party: dict[str, set[str]] = {
         key: set() for key in _THIRD_PARTY_PATTERNS
@@ -98,8 +117,13 @@ def extract_js_surface(js_text: str) -> dict[str, Any]:
 
     def note_url(value: str) -> None:
         if "?" in value:
+            route = value.split("?", 1)[0]
+            if "://" in route:
+                route = urlparse(route).path
             for key, _ in parse_qsl(value.split("?", 1)[1]):
                 params.add(key)
+                if route.startswith("/"):
+                    param_routes.add((route, key))
         host = urlparse(value).hostname or ""
         for category, suffixes in _THIRD_PARTY_PATTERNS.items():
             if any(host == s.lstrip(".") or host.endswith(s)
@@ -134,6 +158,8 @@ def extract_js_surface(js_text: str) -> dict[str, Any]:
             if "?" in value:
                 for key, _ in parse_qsl(value.split("?", 1)[1]):
                     params.add(key)
+                    if path.startswith("/"):
+                        param_routes.add((path, key))
         if value.startswith(("ws://", "wss://")):
             websockets.add(value)
 
@@ -145,6 +171,29 @@ def extract_js_surface(js_text: str) -> dict[str, Any]:
             r"""["'`][^"'`\s]*[?&]([A-Za-z_][\w\-]{1,40})=""", js_text):
         params.add(match.group(1))
 
+    for match in re.finditer(
+            r"[`\"']((?:/api/|api/|/v[0-9]+/|v[0-9]+/)[^`\"'\s]{0,240})[`\"']",
+            js_text):
+        value = match.group(1)
+        path = value.split("?")[0]
+        path = re.sub(r"\$\{[^}]+\}", "{id}", path)
+        if not path.startswith("/"):
+            path = "/" + path
+        if re.fullmatch(r"/[A-Za-z0-9_\-./:{}\[\]*]*", path):
+            routes.add(path)
+            api_paths.add(path)
+        if "?" in value:
+            for key, _ in parse_qsl(value.split("?", 1)[1]):
+                params.add(key)
+                param_routes.add((path, key))
+    for match in re.finditer(r"[`\"']([^`\"']*/api/[^`\"'\s]{0,240})[`\"']",
+                             js_text):
+        value = match.group(1)
+        path = "/api/" + value.split("/api/", 1)[1].split("?")[0]
+        path = re.sub(r"\$\{[^}]+\}", "{id}", path)
+        if re.fullmatch(r"/[A-Za-z0-9_\-./:{}\[\]*]*", path):
+            routes.add(path)
+            api_paths.add(path)
     roles: set[str] = set()
     for match in _ROLE_CALL_RE.finditer(js_text):
         roles.add(match.group(1).strip().lower())
@@ -177,7 +226,11 @@ def extract_js_surface(js_text: str) -> dict[str, Any]:
     return {
         "routes": sorted(routes),
         "api_paths": sorted(api_paths),
-        "params": sorted(params),
+        "params": sorted(p for p in params if _plausible_param(p)),
+        "param_routes": [
+            {"route": route, "param": param}
+            for route, param in sorted(param_routes)
+            if _plausible_param(param)],
         "roles": sorted(roles),
         "websockets": sorted(websockets),
         "third_party": {

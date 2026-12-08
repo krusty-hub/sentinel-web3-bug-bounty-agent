@@ -104,6 +104,9 @@ def _read_inputs(args: argparse.Namespace) -> dict[str, Any]:
     if getattr(args, "web_url", None):
         inputs["web_urls"] = args.web_url
     inputs["xss_checks"] = bool(getattr(args, "xss_checks", False))
+    inputs["sqli_checks"] = bool(getattr(args, "sqli_checks", False))
+    inputs["exposed_checks"] = bool(getattr(args, "exposed_checks", False))
+    inputs["admin_checks"] = bool(getattr(args, "admin_checks", False))
     inputs["authorized_active"] = bool(getattr(args, "authorized_active", False))
     if getattr(args, "sessions", None):
         inputs["sessions"] = json.loads(
@@ -291,6 +294,22 @@ def cmd_run(args: argparse.Namespace) -> int:
             "reports": list(results["reporter"]["reports"].keys()),
             "active_results": results["web2_hunter"].get(
                 "active_results", []),
+            "surface_summary": {
+                "web_request_count": (tig.kv_get("surface_map", {}) or {}).get(
+                    "web_request_count", 0),
+                "routes": len((tig.kv_get("surface_map", {}) or {}).get(
+                    "routes", [])),
+                "params": (tig.kv_get("surface_map", {}) or {}).get(
+                    "params", []),
+                "env_vars": (tig.kv_get("surface_map", {}) or {}).get(
+                    "env_vars", []),
+                "secret_hits": (tig.kv_get("surface_map", {}) or {}).get(
+                    "secret_hits", []),
+                "source_maps": (tig.kv_get("surface_map", {}) or {}).get(
+                    "source_maps", []),
+                "excluded_web_urls": (tig.kv_get("surface_map", {}) or {}).get(
+                    "excluded_web_urls", []),
+            },
         }
         if args.out:
             Path(args.out).write_text(json.dumps(
@@ -533,9 +552,20 @@ def _add_input_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--openapi", help="OpenAPI/Swagger JSON file")
     p.add_argument("--base-url", help="in-scope target base URL")
     p.add_argument("--web-url", action="append", default=[],
-                   help="in-scope web page to map for XSS (repeatable)")
+                   help="in-scope web page to map (repeatable)")
     p.add_argument("--xss-checks", action="store_true",
                    help="run benign reflected XSS marker checks; requires "
+                        "--authorized-active")
+    p.add_argument("--sqli-checks", action="store_true",
+                   help="run benign SQLi quote/true/false differentials "
+                        "on discovered params; requires --authorized-active")
+    p.add_argument("--exposed-checks", action="store_true",
+                   help="inventory fetched routes, bundles, source maps, "
+                        "env vars and keys; check sensitive routes; "
+                        "requires --authorized-active")
+    p.add_argument("--admin-checks", action="store_true",
+                   help="unauthenticated status check for discovered "
+                        "admin/debug/internal routes; requires "
                         "--authorized-active")
     p.add_argument("--authorized-active", action="store_true",
                    help="operator confirms active testing is authorized")

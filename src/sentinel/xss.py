@@ -123,7 +123,7 @@ class _PageParser(HTMLParser):
 def extract_html_surface(html_text: str, page_url: str) -> dict[str, Any]:
     parser = _PageParser()
     try:
-        parser.feed(html_text)
+        parser.feed(html.unescape(html_text))
     except Exception:
         pass
     scripts = sorted({urljoin(page_url, s) for s in parser.scripts})

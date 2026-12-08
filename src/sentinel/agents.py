@@ -132,8 +132,13 @@ class MapperAgent:
                     extracted.get("env_vars") or [])
                 surface.setdefault("params", []).extend(
                     extracted.get("params") or [])
+                surface.setdefault("param_routes", []).extend(
+                    extracted.get("param_routes") or [])
                 from .xss import extract_dom_xss_surface
                 label = js.get("name", "bundle") if isinstance(js, dict) else "bundle"
+                for hit in extracted.get("secret_hits") or []:
+                    surface.setdefault("secret_hits", []).append(
+                        {**hit, "label": label, "source": "local_bundle"})
                 dom = extract_dom_xss_surface(text, label)
                 surface.setdefault("dom_xss", {"sinks": [], "sources": []})
                 surface["dom_xss"]["sinks"].extend(dom["sinks"])
@@ -181,7 +186,7 @@ class MapperAgent:
 
     def _fetch_web_pages(self, ctx: EngagementContext,
                          surface: dict[str, Any], mapper_mod: Any) -> None:
-        """Fetch in-scope pages and same-scope scripts for XSS mapping."""
+        """Fetch in-scope pages, scripts, and linked source maps."""
         from urllib.parse import urlparse
         from .xss import extract_dom_xss_surface, extract_html_surface
         surface.setdefault("web_pages", [])
@@ -189,6 +194,10 @@ class MapperAgent:
         surface.setdefault("dom_xss", {"sinks": [], "sources": []})
         surface.setdefault("excluded_web_urls", [])
         surface.setdefault("web_request_count", 0)
+        surface.setdefault("secret_hits", [])
+        surface.setdefault("env_vars", [])
+        surface.setdefault("source_maps", [])
+        surface.setdefault("web_bundles", [])
         stopped: set[str] = set()
         for url in ctx.inputs.get("web_urls") or []:
             if not ctx.scope.is_url_in_scope(url):
@@ -205,8 +214,10 @@ class MapperAgent:
                 surface["web_request_count"] += 1
                 response = ctx.http.request("GET", url, {})
             except Exception as exc:
+                stopped.add(host)
                 surface["web_pages"].append(
-                    {"url": url, "error": f"{type(exc).__name__}: {exc}"})
+                    {"url": url, "error": f"{type(exc).__name__}: {exc}",
+                     "coverage": "incomplete, host stopped"})
                 continue
             body = response.text[:2_000_000]
             page = {"url": url, "final_url": getattr(response, "url", url),
@@ -228,8 +239,36 @@ class MapperAgent:
             surface["dom_xss"]["sinks"].extend(extracted["dom_xss"]["sinks"])
             surface["dom_xss"]["sources"].extend(
                 extracted["dom_xss"]["sources"])
+            for link in extracted["links"]:
+                if ctx.scope.is_url_in_scope(link):
+                    from urllib.parse import urlparse as _parse_link
+                    path = _parse_link(link).path
+                    if path and path != "/":
+                        surface["routes"].append(path)
+            page_surface = mapper_mod.extract_js_surface(body)
+            surface.setdefault("params", []).extend(
+                page_surface.get("params") or [])
+            from urllib.parse import urlparse as _parse_origin
+            _origin = "{0.scheme}://{0.netloc}".format(_parse_origin(url))
+            surface.setdefault("param_routes", []).extend(
+                {**pair, "origin": _origin}
+                for pair in page_surface.get("param_routes") or [])
+            surface["env_vars"].extend(page_surface.get("env_vars") or [])
+            for hit in page_surface.get("secret_hits") or []:
+                surface["secret_hits"].append(
+                    {**hit, "label": url, "source": "web_page"})
             fetched_scripts = []
-            for script_url in extracted["scripts"][:8]:
+            def _script_priority(script_url: str) -> int:
+                name = script_url.rsplit("/", 1)[-1].lower()
+                if "config" in name:
+                    return 0
+                if name.startswith(("main", "app", "index")):
+                    return 1
+                if "polyfill" in name or "runtime" in name:
+                    return 3
+                return 2
+            for script_url in sorted(extracted["scripts"],
+                                     key=_script_priority)[:8]:
                 if not ctx.scope.is_url_in_scope(script_url):
                     surface["excluded_web_urls"].append(
                         {"url": script_url, "reason": "script out of scope"})
@@ -240,9 +279,11 @@ class MapperAgent:
                     surface["web_request_count"] += 1
                     script_resp = ctx.http.request("GET", script_url, {})
                 except Exception as exc:
+                    stopped.add(urlparse(script_url).hostname or "")
                     fetched_scripts.append(
                         {"url": script_url,
-                         "error": f"{type(exc).__name__}: {exc}"})
+                         "error": f"{type(exc).__name__}: {exc}",
+                         "coverage": "incomplete, host stopped"})
                     continue
                 if script_resp.status == 429:
                     stopped.add(urlparse(script_url).hostname or "")
@@ -252,6 +293,29 @@ class MapperAgent:
                 surface["routes"].extend(js_surface.get("api_paths") or [])
                 surface.setdefault("params", []).extend(
                     js_surface.get("params") or [])
+                from urllib.parse import urlparse as _parse_script_origin
+                _script_origin = "{0.scheme}://{0.netloc}".format(
+                    _parse_script_origin(script_url))
+                surface.setdefault("param_routes", []).extend(
+                    {**pair, "origin": _script_origin}
+                    for pair in js_surface.get("param_routes") or [])
+                surface["env_vars"].extend(js_surface.get("env_vars") or [])
+                surface["roles"].extend(js_surface.get("roles") or [])
+                surface["websockets"].extend(
+                    js_surface.get("websockets") or [])
+                for hit in js_surface.get("secret_hits") or []:
+                    surface["secret_hits"].append(
+                        {**hit, "label": script_url, "source": "web_bundle"})
+                surface["web_bundles"].append({
+                    "url": script_url, "status": int(script_resp.status),
+                    "routes": js_surface.get("routes") or [],
+                    "api_paths": js_surface.get("api_paths") or [],
+                    "params": js_surface.get("params") or [],
+                    "env_vars": js_surface.get("env_vars") or [],
+                    "secret_hits": js_surface.get("secret_hits") or [],
+                })
+                self._fetch_source_map(ctx, surface, mapper_mod,
+                                       script_url, text, stopped)
                 dom = extract_dom_xss_surface(text, script_url)
                 surface["dom_xss"]["sinks"].extend(dom["sinks"])
                 surface["dom_xss"]["sources"].extend(dom["sources"])
@@ -277,6 +341,101 @@ class MapperAgent:
         surface["excluded_web_urls"] = excluded
         surface["params"] = sorted(set(surface.get("params") or []))
         surface["routes"] = sorted(set(surface.get("routes") or []))
+        surface["roles"] = sorted(set(surface.get("roles") or []))
+        surface["websockets"] = sorted(set(surface.get("websockets") or []))
+        env_seen = set(); env_vars = []
+        for item in surface.get("env_vars") or []:
+            key = (item.get("name"), item.get("classification"))
+            if key not in env_seen:
+                env_seen.add(key); env_vars.append(item)
+        surface["env_vars"] = env_vars
+        hit_seen = set(); hits = []
+        for item in surface.get("secret_hits") or []:
+            key = (item.get("label"), item.get("kind"), item.get("line"),
+                   item.get("redacted"))
+            if key not in hit_seen:
+                hit_seen.add(key); hits.append(item)
+        surface["secret_hits"] = hits
+
+    def _fetch_source_map(self, ctx: EngagementContext,
+                          surface: dict[str, Any], mapper_mod: Any,
+                          script_url: str, text: str,
+                          stopped: set[str]) -> None:
+        """Fetch a linked in-scope source map and inventory it redacted."""
+        import re as _re
+        from urllib.parse import urljoin, urlparse
+        matches = _re.findall(r"sourceMappingURL=([^\s]+)", text)
+        if not matches:
+            return
+        map_ref = matches[-1].strip().strip(chr(34) + chr(39))
+        if map_ref.startswith("data:"):
+            surface["source_maps"].append(
+                {"script_url": script_url, "inline": True,
+                 "note": "inline source map present, content not stored"})
+            return
+        map_url = urljoin(script_url, map_ref)
+        if not ctx.scope.is_url_in_scope(map_url):
+            surface["excluded_web_urls"].append(
+                {"url": map_url, "reason": "source map out of scope"})
+            return
+        if (urlparse(map_url).hostname or "") in stopped:
+            surface["source_maps"].append(
+                {"url": map_url, "script_url": script_url,
+                 "skipped": "host stopped"})
+            return
+        if any(item.get("url") == map_url
+               for item in surface.get("source_maps") or []):
+            return
+        try:
+            surface["web_request_count"] += 1
+            response = ctx.http.request("GET", map_url, {})
+        except Exception as exc:
+            stopped.add(urlparse(map_url).hostname or "")
+            surface["source_maps"].append(
+                {"url": map_url, "script_url": script_url,
+                 "error": f"{type(exc).__name__}: {exc}",
+                 "coverage": "incomplete, host stopped"})
+            return
+        if response.status == 429:
+            stopped.add(urlparse(map_url).hostname or "")
+        record: dict[str, Any] = {
+            "url": map_url, "script_url": script_url,
+            "status": int(response.status),
+            "bytes": len(response.body or b""),
+            "sources": [], "sources_content_present": False,
+            "secret_hits": [], "env_vars": [],
+        }
+        if response.status == 200:
+            try:
+                payload = json.loads(response.text[:5_000_000])
+            except Exception:
+                payload = {}
+            if isinstance(payload, dict):
+                sources = payload.get("sources") or []
+                contents = payload.get("sourcesContent") or []
+                record["sources"] = [str(x)[:300] for x in sources[:100]]
+                record["sources_content_present"] = bool(
+                    any(isinstance(x, str) and x for x in contents))
+                for index, content in enumerate(contents[:100]):
+                    if not isinstance(content, str):
+                        continue
+                    label = (str(sources[index]) if index < len(sources)
+                             else f"source-{index}")
+                    extracted = mapper_mod.extract_js_surface(content)
+                    surface["routes"].extend(extracted.get("routes") or [])
+                    surface["routes"].extend(extracted.get("api_paths") or [])
+                    surface.setdefault("params", []).extend(
+                        extracted.get("params") or [])
+                    surface.setdefault("param_routes", []).extend(
+                        extracted.get("param_routes") or [])
+                    record["env_vars"].extend(extracted.get("env_vars") or [])
+                    surface["env_vars"].extend(extracted.get("env_vars") or [])
+                    for hit in extracted.get("secret_hits") or []:
+                        item = {**hit, "label": f"{map_url}:{label}",
+                                "source": "source_map"}
+                        record["secret_hits"].append(item)
+                        surface["secret_hits"].append(item)
+        surface["source_maps"].append(record)
 
 
 class Web2HunterAgent:
@@ -304,6 +463,52 @@ class Web2HunterAgent:
                     evidence=f"{hit.kind} at line {hit.line}: {hit.redacted}",
                     detector="bundle_secret_classifier", vuln_class="secret_exposure"))
         surface = ctx.tig.kv_get("surface_map", {}) or {}
+        for hit in surface.get("secret_hits") or []:
+            if hit.get("classification") != "secret" or \
+                    hit.get("source") == "local_bundle":
+                continue
+            label = str(hit.get("label") or "web bundle")
+            findings.append(Finding(
+                title=f"Secret material exposed in web content ({hit.get('kind')})",
+                severity="high", cwe="CWE-798", component=label,
+                root_cause=f"{hit.get('kind')} shipped to the browser in {label}",
+                description="A credential classified as secret is present in "
+                            "client-side content. It was not used or validated.",
+                impact="Anyone can extract and abuse the credential.",
+                remediation="Move the credential server-side, rotate it, and "
+                            "ship only publishable keys to the browser.",
+                confidence=float(hit.get("confidence") or 0.8),
+                evidence=(f"{hit.get('kind')} at line {hit.get('line')}: "
+                          f"{hit.get('redacted')}"),
+                poc_evidence=json.dumps(hit, default=str)[:2000],
+                poc_steps=["Fetch the captured in-scope page, bundle, or source map.",
+                           "Locate the redacted secret classification at the captured line.",
+                           "Do not use or validate the credential."],
+                detector="bundle_secret_classifier",
+                vuln_class="secret_exposure"))
+        for source_map in surface.get("source_maps") or []:
+            if source_map.get("status") == 200 and \
+                    source_map.get("sources_content_present"):
+                findings.append(Finding(
+                    title="Public source map exposes original source content",
+                    severity="low", cwe="CWE-200",
+                    component=str(source_map.get("url")),
+                    root_cause="A linked source map is publicly fetchable "
+                               "and contains sourcesContent.",
+                    description="Source exposure alone is not proof of a "
+                                "vulnerability. Parked unless secret "
+                                "material is also classified.",
+                    impact="Attackers can read original client source and "
+                           "hidden route names.",
+                    remediation="Do not publish source maps with "
+                                "sourcesContent in production.",
+                    confidence=0.55,
+                    evidence=json.dumps(
+                        {k: source_map.get(k) for k in
+                         ("url", "script_url", "status", "bytes", "sources")},
+                        default=str)[:2000],
+                    detector="source_map_exposure",
+                    vuln_class="information_exposure"))
         for sink in (surface.get("dom_xss") or {}).get("sinks") or []:
             if sink.get("sanitizer_nearby"):
                 continue
@@ -326,15 +531,111 @@ class Web2HunterAgent:
         if ctx.inputs.get("authorized_active") and ctx.inputs.get("xss_checks") \
                 and ctx.http is not None:
             active_results.extend(self._xss(ctx, findings, surface))
+        if ctx.inputs.get("authorized_active") and ctx.inputs.get("sqli_checks") \
+                and ctx.http is not None:
+            active_results.extend(self._sqli(ctx, findings, surface))
+        if ctx.inputs.get("authorized_active") and \
+                (ctx.inputs.get("exposed_checks") or
+                 ctx.inputs.get("admin_checks")) and ctx.http is not None:
+            active_results.extend(self._sensitive_routes(ctx, findings, surface))
         if ctx.inputs.get("authorized_active") and ctx.inputs.get("base_url") \
                 and ctx.http is not None:
-            active_results = self._active(ctx, findings)
+            active_results.extend(self._active(ctx, findings))
         elif ctx.inputs.get("base_url"):
             ctx.audit(self.name, "active_tests_skipped",
                       "authorized_active flag not set")
         ids = _store_findings(ctx, self.name, findings)
         return {"finding_ids": ids, "active_results": active_results}
 
+
+    def _sqli(self, ctx: EngagementContext, findings: list[Finding],
+              surface: dict[str, Any]) -> list[dict[str, Any]]:
+        from .web_checks import SqliDifferentialTester, sqli_candidates
+        tester = SqliDifferentialTester(ctx.http, ctx.scope, authorized=True)
+        results: list[dict[str, Any]] = []
+        for candidate in sqli_candidates(surface):
+            if not ctx.scope.is_url_in_scope(candidate["url"]):
+                results.append({
+                    "test": "sqli_differential", "endpoint": candidate["url"],
+                    "verdict": "inconclusive",
+                    "evidence": {"param": candidate["param"],
+                                 "skipped": "candidate out of scope"},
+                    "finding": None,
+                    "candidate_source": candidate.get("source")})
+                continue
+            result = tester.test(candidate["url"], candidate["param"],
+                                 authorized=True)
+            result["candidate_source"] = candidate.get("source")
+            results.append(result)
+            if result.get("verdict") == "confirmed":
+                _append_result_finding(findings, result, "sql_injection")
+            elif result.get("verdict") == "inconclusive" and \
+                    (result.get("evidence") or {}).get("probes"):
+                findings.append(Finding(
+                    title="SQL injection differential inconclusive in "
+                          f"{candidate['param']} parameter",
+                    severity="low", cwe="CWE-89",
+                    component=candidate["url"],
+                    root_cause="True/false responses differed without a "
+                               "baseline match or SQL error proof.",
+                    description="Parked by the validator gate. No data "
+                                "was extracted.",
+                    impact="Unproven.",
+                    remediation="Use parameterized queries and verify the "
+                                "endpoint manually with owned test data.",
+                    confidence=0.4,
+                    evidence=json.dumps(result.get("evidence"),
+                                        default=str)[:2000],
+                    detector="sqli_differential",
+                    vuln_class="sql_injection"))
+        ctx.audit(self.name, "sqli_checks_complete",
+                  f"{len(results)} candidates, {tester.request_count} requests")
+        return results
+
+    def _sensitive_routes(self, ctx: EngagementContext,
+                          findings: list[Finding],
+                          surface: dict[str, Any]) -> list[dict[str, Any]]:
+        from .web_checks import (SensitiveRouteChecker,
+                                 sensitive_route_candidates)
+        checker = SensitiveRouteChecker(ctx.http, ctx.scope, authorized=True)
+        results: list[dict[str, Any]] = []
+        for candidate in sensitive_route_candidates(surface):
+            if not ctx.scope.is_url_in_scope(candidate["url"]):
+                results.append({
+                    "test": "sensitive_route_unauthenticated",
+                    "endpoint": candidate["url"], "verdict": "inconclusive",
+                    "evidence": {"source": candidate.get("source"),
+                                 "skipped": "candidate out of scope"},
+                    "finding": None})
+                continue
+            result = checker.test(candidate["url"], authorized=True,
+                                  source=candidate.get("source", "discovered"))
+            results.append(result)
+            if result.get("verdict") == "confirmed":
+                _append_result_finding(findings, result, "admin_exposure")
+            elif result.get("verdict") == "inconclusive" and \
+                    (result.get("evidence") or {}).get("status") == 200:
+                findings.append(Finding(
+                    title="Sensitive route returned 200 without proof: "
+                          f"{candidate['url']}",
+                    severity="low", cwe="CWE-862",
+                    component=candidate["url"],
+                    root_cause="Unauthenticated 200 response without a "
+                               "sensitive marker or with SPA fallback "
+                               "ambiguity.",
+                    description="Parked by the validator gate. A 200 "
+                                "alone is not an admin bypass.",
+                    impact="Unproven.",
+                    remediation="Confirm the route requires authentication "
+                                "and server-side authorization.",
+                    confidence=0.4,
+                    evidence=json.dumps(result.get("evidence"),
+                                        default=str)[:2000],
+                    detector="sensitive_route_unauthenticated",
+                    vuln_class="admin_exposure"))
+        ctx.audit(self.name, "sensitive_route_checks_complete",
+                  f"{len(results)} candidates, {checker.request_count} requests")
+        return results
 
     def _xss(self, ctx: EngagementContext, findings: list[Finding],
              surface: dict[str, Any]) -> list[dict[str, Any]]:
@@ -483,12 +784,12 @@ def _append_result_finding(findings: list[Finding], result: Any,
             root_cause=f"Active {vuln_class} test confirmed against operator "
                        "owned accounts",
             confidence=0.9, detector=f"web2_{vuln_class}", vuln_class=vuln_class)
-    finding.confidence = max(finding.confidence, 0.9)
+    finding.confidence = max(finding.confidence, 0.82)
     finding.poc_evidence = finding.poc_evidence or json.dumps(evidence, default=str)[:4000]
     finding.poc_steps = finding.poc_steps or [
-        "Use two operator owned test accounts (A and B).",
-        "Replay the captured request from account B against account A resource.",
-        "Observe the confirmed response in the captured evidence."]
+        "Replay only the captured benign request sequence.",
+        "Compare the response with the captured baseline evidence.",
+        "Stop at proof. Do not access other-user data or extract data."]
     finding.vuln_class = finding.vuln_class or vuln_class
     findings.append(finding)
 

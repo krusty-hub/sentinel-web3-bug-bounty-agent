@@ -71,7 +71,36 @@ class _Handler(BaseHTTPRequestHandler):
         user = self._user()
 
         if path == "/":
-            return self._json(200, {"ok": True, "app": "fixture"})
+            return self._send(
+                200,
+                b'<html><script src="/app.js"></script>'
+                b'<a href="/api/search?q=sentinel">search</a></html>',
+                "text/html")
+        if path == "/app.js":
+            body = (
+                'const publishableKey="pk_live_51H7qwertypublishablekey0000";'
+                'const stripeSecret="sk_"+"live_"+"51H7qwertysecretkey00000000";'
+                'fetch("/api/admin"); fetch("/api/search?query=1");'
+                'const NEXT_PUBLIC_API_URL="https://example.test";'
+                '\n//# sourceMappingURL=app.js.map\n').encode()
+            return self._send(200, body, "application/javascript")
+        if path == "/app.js.map":
+            return self._json(200, {
+                "version": 3,
+                "sources": ["webpack://fixture/src/app.ts"],
+                "sourcesContent": [
+                    'fetch("/api/internal/config");'
+                    'const VITE_PUBLIC_KEY="public-value-123456";'],
+            })
+        if path == "/admin":
+            return self._send(
+                200, b"<html><title>Admin dashboard</title>"
+                b"<body>admin dashboard users config</body></html>",
+                "text/html")
+        if path == "/spa-admin":
+            return self._send(
+                200, b"<html><title>Fixture app</title><body>app shell</body></html>",
+                "text/html")
         if path == "/.env":
             body = (b"DATABASE_URL=postgres://fixture:fixturepass@localhost/db\n"
                     b"SECRET_KEY=fixture-secret-value-123456\n"
