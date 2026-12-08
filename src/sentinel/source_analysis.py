@@ -28,7 +28,9 @@ SOURCE_EXTENSIONS = {
     ".rb": "ruby", ".php": "php",
 }
 SKIP_DIRS = {".git", "node_modules", "vendor", "depends", "__pycache__",
-             ".venv", "venv", "target", "build", "dist", ".next"}
+             ".venv", "venv", "target", "build", "dist", ".next",
+             "third_party", "thirdparty", "external", "secp256k1",
+             "leveldb", "univalue", "crc32c", "minisketch", "locale"}
 TEST_DIRS = {"test", "tests", "testing", "fixtures", "testdata", "fuzz",
              "benchmark", "bench"}
 
@@ -89,7 +91,7 @@ _RULES = [
           "SQL text is assembled with interpolated values instead of bound parameters",
           "SQL injection if interpolated values are attacker influenced.",
           "Use parameterized queries or prepared statements for every value.",
-          0.6),
+          0.6, guard=r"(fmt\.Errorf|log\.|Errorf|panic\()"),
     _rule("tls_verification_disabled", ("go", "python", "javascript",
                                          "typescript", "rust", "java"),
           r"(InsecureSkipVerify\s*:\s*true|verify\s*=\s*False|rejectUnauthorized\s*:\s*false|danger_accept_invalid_certs\s*\(\s*true)",
@@ -175,7 +177,88 @@ _RULES = [
           "Node crash or halted validation if peer supplied data can reach the assertion.",
           "Return a validation error for peer influenced conditions and reserve assertions for internal invariants.",
           0.48),
+    _rule("go_pprof_import", ("go",),
+          r'"net/http/pprof"',
+          "pprof profiling handlers imported", "medium", "CWE-489",
+          "debug_exposure",
+          "net/http/pprof registers profiling handlers on the default mux",
+          "Profiling and goroutine dumps exposed if the mux is publicly reachable.",
+          "Serve pprof only on a loopback admin listener behind authentication.",
+          0.58),
+    _rule("cors_wildcard", ("go", "javascript", "typescript", "python", "java"),
+          r"(Access-Control-Allow-Origin[^\n]{0,40}\*|AllowOrigins?[^\n]{0,40}\*|allowedOrigins?[^\n]{0,40}\*)",
+          "Wildcard CORS origin", "medium", "CWE-942",
+          "cors_misconfiguration",
+          "CORS allows any origin",
+          "Any website can read responses if credentials or sensitive data are involved.",
+          "Allowlist exact trusted origins and never combine wildcard with credentials.",
+          0.55),
+    _rule("bind_all_interfaces", ("go", "python", "javascript", "typescript", "rust"),
+          r"(ListenAndServe\s*\(\s*\"0\.0\.0\.0|bind\s*\([^)]*0\.0\.0\.0|host\s*=\s*['\"]0\.0\.0\.0)",
+          "Service binds all network interfaces", "medium", "CWE-200",
+          "network_exposure",
+          "A listener binds 0.0.0.0 instead of loopback or a scoped interface",
+          "Admin or internal endpoints may become publicly reachable.",
+          "Bind loopback by default and expose only through an authenticated proxy.",
+          0.5),
+    _rule("unbounded_request_read", ("go", "python", "javascript", "typescript"),
+          r"(io\.ReadAll\s*\(\s*\w+\.Body|ioutil\.ReadAll\s*\(\s*\w+\.Body|request\.get_data\s*\(\s*\))",
+          "Unbounded request body read", "medium", "CWE-400",
+          "resource_exhaustion",
+          "Request body is read fully into memory without a size bound",
+          "Memory exhaustion denial of service with oversized bodies.",
+          "Wrap the body with a max-bytes reader and reject oversized requests.",
+          0.57),
+    _rule("http_client_no_timeout", ("go",),
+          r"\bhttp\.(Get|Post|Head)\s*\(",
+          "HTTP client call without timeout", "medium", "CWE-400",
+          "resource_exhaustion",
+          "Package level HTTP helpers use a client with no timeout",
+          "Slow or hung upstreams can exhaust goroutines and connections.",
+          "Use a dedicated http.Client with total and dial timeouts.",
+          0.52),
+    _rule("regex_compile_variable", ("go", "python", "javascript", "typescript"),
+          r"(regexp\.Compile\s*\(\s*[A-Za-z_]|new RegExp\s*\(\s*[A-Za-z_$]|re\.compile\s*\(\s*[A-Za-z_])",
+          "Regex compiled from a variable", "medium", "CWE-1333",
+          "regex_dos",
+          "A regular expression is compiled from a variable pattern",
+          "Regex denial of service or unintended matching if the pattern is user input.",
+          "Use fixed patterns, escape user input, and bound pattern length.",
+          0.5),
+    _rule("float_money_math", ("go", "cpp", "c", "rust", "python", "javascript", "typescript"),
+          r"(?i)(float64|float32|double|f64|f32)\b[^\n]{0,60}(amount|balance|reward|fee|payout|price)|(amount|balance|reward|fee|payout|price)[^\n]{0,60}(float64|float32|double|f64|f32)\b",
+          "Floating point used near money values", "medium", "CWE-682",
+          "precision_loss",
+          "Floating point types appear next to amount, balance, reward, fee, or payout handling",
+          "Rounding errors can create or destroy value in accounting paths.",
+          "Use integer smallest-unit arithmetic or a checked decimal type.",
+          0.5),
+    _rule("ignored_error_value_path", ("go",),
+          r"(?i)(transfer|payout|reward|withdraw|claim|sign)[^\n]{0,80},\s*_\s*:=|,\s*_\s*:=\s*[^\n]{0,80}(transfer|payout|reward|withdraw|claim|sign)",
+          "Error ignored on a value path", "high", "CWE-754",
+          "unchecked_error",
+          "An error return is discarded next to transfer, payout, reward, withdraw, claim, or signing code",
+          "Failed value movement may be recorded as success, or the reverse.",
+          "Check and propagate every error on value paths and make updates atomic.",
+          0.56),
+    _rule("cpp_memcpy_variable_length", ("c", "cpp"),
+          r"\bmemcpy\s*\([^,]+,[^,]+,\s*(?!sizeof)[A-Za-z_][\w.\-]*\s*\)",
+          "memcpy with variable length", "medium", "CWE-120",
+          "buffer_overflow",
+          "memcpy length comes from a variable with no visible destination bound",
+          "Buffer overflow if the length can exceed the destination capacity.",
+          "Clamp the length to destination capacity and reject oversized input.",
+          0.5),
+    _rule("cpp_narrowing_cast_value", ("c", "cpp"),
+          r"(?i)static_cast<\s*(uint8_t|uint16_t|uint32_t|int|unsigned int)\s*>\s*\([^)]*(amount|balance|height|size|length|count|supply|reward|fee)",
+          "Narrowing cast on a value field", "medium", "CWE-704",
+          "integer_truncation",
+          "A wider value field is cast to a narrower integer type",
+          "Truncation can bypass limits or corrupt accounting for large values.",
+          "Range check before casting, or keep the wider type end to end.",
+          0.52),
 ]
+
 
 
 def language_for_path(path: str | Path) -> str | None:
@@ -204,6 +287,10 @@ def collect_source_files(root: str | Path, *, include_tests: bool = False,
             continue
         if not include_tests and parts & TEST_DIRS:
             continue
+        if not include_tests and re.search(
+                r"(_test|_bench|bench_|test_|_spec)\.|(^|/)bench",
+                path.name.lower()):
+            continue
         language = language_for_path(path)
         if language is None:
             continue
@@ -228,6 +315,24 @@ def map_source_surface(files: Iterable[SourceFile]) -> dict:
             "paths": [item.path for item in files[:200]]}
 
 
+_ATTACKER_HINTS = ("req.", "request", "param", "query", "input", "user",
+                   "header", "cookie", "body", "form", "argv", "peer",
+                   "remote", "untrusted", "external")
+_INTERNAL_HINTS = ("table", "column", "constant", "config", "default",
+                   "internal", "local", "test", "example", "placeholder")
+
+
+def _context_confidence(base: float, line: str) -> float:
+    """Adjust hypothesis confidence by visible data-origin hints."""
+    low = line.lower()
+    score = base
+    if any(h in low for h in _ATTACKER_HINTS):
+        score += 0.08
+    if any(h in low for h in _INTERNAL_HINTS):
+        score -= 0.12
+    return round(max(0.2, min(score, 0.69)), 3)
+
+
 def analyze_source_files(files: Iterable[SourceFile],
                          max_per_detector: int = 25) -> list[Finding]:
     """Run conservative detectors. One finding per detector and file."""
@@ -241,6 +346,9 @@ def analyze_source_files(files: Iterable[SourceFile],
             if counts.get(rule.detector, 0) >= max_per_detector:
                 continue
             for lineno, line in enumerate(lines, start=1):
+                stripped = line.strip()
+                if stripped.startswith(("//", "#", "*", "/*")):
+                    continue
                 if not rule.pattern.search(line):
                     continue
                 if rule.guard and rule.guard.search(line):
@@ -255,7 +363,7 @@ def analyze_source_files(files: Iterable[SourceFile],
                                  "generic source analysis. Reachability and "
                                  "attacker control are not yet proven."),
                     impact=rule.impact, remediation=rule.remediation,
-                    confidence=rule.confidence,
+                    confidence=_context_confidence(rule.confidence, line),
                     evidence=f"{item.path}:{lineno}: {line.strip()[:240]}",
                     detector=f"source_{rule.detector}",
                     vuln_class=rule.vuln_class,
@@ -264,6 +372,9 @@ def analyze_source_files(files: Iterable[SourceFile],
                 break
         for hit in classify_bundle(item.text):
             if hit.classification != "secret":
+                continue
+            if hit.kind == "assigned_secret" and item.language in (
+                    "c", "cpp", "java", "rust"):
                 continue
             if counts.get("source_secret", 0) >= max_per_detector:
                 break

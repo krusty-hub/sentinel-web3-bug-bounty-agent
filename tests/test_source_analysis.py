@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 
 from sentinel.agents import EngagementContext, MapperAgent, Web3HunterAgent
-from sentinel.dedupe import known_issue_match
+from sentinel.dedupe import known_issue_match, similarity
 from sentinel.models import Finding
 from sentinel.scope import Scope
 from sentinel.source_analysis import (SourceFile, analyze_source_files,
@@ -72,6 +72,59 @@ class SourceAnalysisTests(unittest.TestCase):
         self.assertIsNotNone(match)
         self.assertIsNone(known_issue_match(
             candidate, ["Cadence Mining rotation timestamp issue"]))
+
+    def test_node_indexer_detectors_and_false_positive_guards(self):
+        files = [
+            SourceFile("main.go", "go", 'import _ "net/http/pprof"\n'),
+            SourceFile("api.go", "go", "b, _ := io.ReadAll(r.Body)\n"),
+            SourceFile("pay.go", "go", "amt, _ := transferReward(user)\n"),
+            SourceFile("err.go", "go",
+                       'return fmt.Errorf("delete keys failed: %w", err)\n'),
+            SourceFile("node.cpp", "cpp",
+                       "auto n = static_cast<uint32_t>(amount);\n"),
+        ]
+        detectors = {f.detector for f in analyze_source_files(files)}
+        self.assertIn("source_go_pprof_import", detectors)
+        self.assertIn("source_unbounded_request_read", detectors)
+        self.assertIn("source_ignored_error_value_path", detectors)
+        self.assertIn("source_cpp_narrowing_cast_value", detectors)
+        self.assertNotIn("source_sql_string_construction", detectors)
+
+    def test_collect_skips_test_files_and_vendored_crypto(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "api_test.go").write_text("package api\n")
+            (root / "secp256k1").mkdir()
+            (root / "secp256k1" / "bench.c").write_text("strcpy(a,b);\n")
+            (root / "main.go").write_text("package main\n")
+            files = collect_source_files(root)
+            self.assertEqual([f.path.endswith("main.go") for f in files],
+                             [True])
+
+    def test_distinct_locations_are_not_duplicates(self):
+        a = Finding(title="SQL query built by string construction in a.go",
+                    severity="high", cwe="CWE-89", component="a.go:1",
+                    root_cause="SQL text is assembled with interpolated values",
+                    evidence="a.go:1: q := fmt.Sprintf(...)")
+        b = Finding(title="SQL query built by string construction in b.go",
+                    severity="high", cwe="CWE-89", component="b.go:9",
+                    root_cause="SQL text is assembled with interpolated values",
+                    evidence="b.go:9: q := fmt.Sprintf(...)")
+        self.assertLess(similarity(a, b), 0.65)
+
+    def test_comments_ignored_and_context_confidence(self):
+        files = [
+            SourceFile("a.go", "go",
+                       "// q := fmt.Sprintf(`SELECT * FROM %s`, table)\n"),
+            SourceFile("b.go", "go",
+                       "q := fmt.Sprintf(`SELECT * FROM t WHERE name = '%s'`, req.Query)\n"),
+            SourceFile("c.go", "go",
+                       "q := fmt.Sprintf(`SELECT * FROM %s`, table)\n"),
+        ]
+        findings = analyze_source_files(files)
+        self.assertEqual(len(findings), 2)
+        by_file = {f.component.split(":")[0]: f.confidence for f in findings}
+        self.assertGreater(by_file["b.go"], by_file["c.go"])
 
 
 if __name__ == "__main__":

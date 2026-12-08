@@ -34,6 +34,11 @@ def similarity(a: Finding, b: Finding) -> float:
         score += 0.05
     if a.component.split(":")[0] == b.component.split(":")[0]:
         score += 0.05
+    elif a.component and b.component:
+        # Same generic detector text at different locations is a distinct
+        # instance, not a duplicate. Identical evidence still matches.
+        if not a.evidence or a.evidence != b.evidence:
+            score *= 0.6
     return min(score, 1.0)
 
 
