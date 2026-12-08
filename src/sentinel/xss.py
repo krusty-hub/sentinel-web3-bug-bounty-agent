@@ -235,7 +235,16 @@ class ReflectedXssTester:
         probe_url = _with_param(url, param, probe)
         _require_scope(self.scope, probe_url)
         self.request_count += 1
-        response = self.client.request("GET", probe_url, {})
+        try:
+            response = self.client.request("GET", probe_url, {})
+        except Exception as exc:
+            self.stopped_hosts.add(host)
+            return {"test": "reflected_xss_marker", "endpoint": url,
+                    "verdict": "inconclusive",
+                    "evidence": {"param": param, "probe_url": probe_url,
+                                 "error": f"{type(exc).__name__}: {exc}",
+                                 "note": "host stopped after transport error"},
+                    "finding": None}
         body = response.text if hasattr(response, "text") else str(
             getattr(response, "body", ""))
         status = int(getattr(response, "status", 0) or 0)

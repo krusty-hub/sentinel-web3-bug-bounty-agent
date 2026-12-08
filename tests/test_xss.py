@@ -151,3 +151,16 @@ class AgentScopeFilterTests(unittest.TestCase):
             results = Web2HunterAgent()._xss(ctx, [], surface)
         self.assertEqual(results[0]["evidence"]["skipped"],
                          "candidate out of scope")
+
+
+class TransportErrorTests(unittest.TestCase):
+    def test_disconnect_is_inconclusive_and_stops_host(self):
+        class Boom:
+            def request(self, method, url, headers=None):
+                raise ConnectionResetError("closed")
+        tester = ReflectedXssTester(Boom(), FakeScope(), True)
+        result = tester.test("https://example.com/search", "q")
+        self.assertEqual(result["verdict"], "inconclusive")
+        second = tester.test("https://example.com/search", "q")
+        self.assertIn("skipped", second["evidence"])
+        self.assertEqual(tester.request_count, 1)
