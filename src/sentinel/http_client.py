@@ -7,6 +7,7 @@ exercise any client built on top of this module.
 
 from __future__ import annotations
 
+import http.client
 import json
 import time
 import urllib.error
@@ -86,9 +87,14 @@ class UrllibTransport:
             url, data=body, headers=dict(headers), method=method.upper()
         )
         start = time.monotonic()
+        def read_all(stream: Any) -> bytes:
+            try:
+                return stream.read()
+            except http.client.IncompleteRead as exc:
+                return exc.partial or b""
         try:
             with urllib.request.urlopen(request, timeout=timeout) as resp:
-                payload = resp.read()
+                payload = read_all(resp)
                 return HttpResponse(
                     status=int(resp.status),
                     headers=dict(resp.headers.items()),
@@ -97,7 +103,7 @@ class UrllibTransport:
                     elapsed_ms=(time.monotonic() - start) * 1000.0,
                 )
         except urllib.error.HTTPError as exc:
-            payload = exc.read() if exc.fp is not None else b""
+            payload = read_all(exc) if exc.fp is not None else b""
             return HttpResponse(
                 status=int(exc.code),
                 headers=dict(exc.headers.items()) if exc.headers else {},

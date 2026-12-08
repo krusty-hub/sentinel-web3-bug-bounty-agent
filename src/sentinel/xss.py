@@ -234,8 +234,8 @@ class ReflectedXssTester:
         probe = f"<!--{token}-->"
         probe_url = _with_param(url, param, probe)
         _require_scope(self.scope, probe_url)
-        response = self.client.request("GET", probe_url, {})
         self.request_count += 1
+        response = self.client.request("GET", probe_url, {})
         body = response.text if hasattr(response, "text") else str(
             getattr(response, "body", ""))
         status = int(getattr(response, "status", 0) or 0)

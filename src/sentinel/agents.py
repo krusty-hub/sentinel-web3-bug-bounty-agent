@@ -202,8 +202,8 @@ class MapperAgent:
                     {"url": url, "skipped": "host stopped after 429 or WAF"})
                 continue
             try:
-                response = ctx.http.request("GET", url, {})
                 surface["web_request_count"] += 1
+                response = ctx.http.request("GET", url, {})
             except Exception as exc:
                 surface["web_pages"].append(
                     {"url": url, "error": f"{type(exc).__name__}: {exc}"})
@@ -231,8 +231,8 @@ class MapperAgent:
                 if (urlparse(script_url).hostname or "") in stopped:
                     continue
                 try:
-                    script_resp = ctx.http.request("GET", script_url, {})
                     surface["web_request_count"] += 1
+                    script_resp = ctx.http.request("GET", script_url, {})
                 except Exception as exc:
                     fetched_scripts.append(
                         {"url": script_url,

@@ -104,3 +104,31 @@ class XssTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TransportTests(unittest.TestCase):
+    def test_incomplete_read_returns_partial_body(self):
+        import http.client
+        from unittest.mock import patch
+        from sentinel.http_client import UrllibTransport
+
+        class Stream:
+            status = 200
+            headers = {}
+
+            def read(self):
+                raise http.client.IncompleteRead(b"partial", 100)
+
+            def geturl(self):
+                return "https://example.com/"
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        with patch("urllib.request.urlopen", return_value=Stream()):
+            response = UrllibTransport()(
+                "GET", "https://example.com/", {}, None, 5)
+        self.assertEqual(response.body, b"partial")
