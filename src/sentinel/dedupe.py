@@ -47,3 +47,25 @@ def find_duplicates(candidate: Finding, tig: TIG,
         if score >= threshold:
             results.append((existing, round(score, 4)))
     return sorted(results, key=lambda pair: pair[1], reverse=True)
+
+
+def known_issue_match(candidate: Finding, known_issues: list[str],
+                      threshold: float = 0.45) -> tuple[str, float] | None:
+    """Match a candidate against operator supplied prior report titles.
+
+    Prior titles are short, so token overlap is scored against the shorter
+    side. This is an exclusion filter, not proof of duplication.
+    """
+    cand = normalize(candidate.title + " " + candidate.root_cause + " " +
+                     candidate.vuln_class.replace("_", " "))
+    best: tuple[str, float] | None = None
+    for issue in known_issues:
+        tokens = normalize(issue)
+        if not tokens or not cand:
+            continue
+        score = len(tokens & cand) / min(len(tokens), len(cand))
+        if best is None or score > best[1]:
+            best = (issue, round(score, 4))
+    if best and best[1] >= threshold:
+        return best
+    return None

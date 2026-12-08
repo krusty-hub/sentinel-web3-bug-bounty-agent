@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .dedupe import find_duplicates
+from .dedupe import find_duplicates, known_issue_match
 from .hypotheses import seed_hypotheses
 from .models import Finding
 from .scope import Scope
@@ -48,6 +48,11 @@ def _store_findings(ctx: EngagementContext, actor: str,
     ids: list[int] = []
     existing = ctx.tig.list_findings()
     for finding in findings:
+        known = known_issue_match(finding, ctx.scope.known_issues)
+        if known:
+            finding.status = "duplicate"
+            finding.metadata["known_issue_match"] = known[0]
+            finding.metadata["known_issue_score"] = known[1]
         dupes = find_duplicates(finding, ctx.tig)
         if dupes:
             finding.status = "duplicate"
@@ -138,6 +143,10 @@ class MapperAgent:
                 mapped = mapper_mod.map_solidity_surface(source)
                 surface.setdefault("contracts", []).append(
                     {"name": name, **mapped})
+            if ctx.inputs.get("source_files"):
+                from .source_analysis import map_source_surface
+                surface["source"] = map_source_surface(
+                    ctx.inputs["source_files"])
             if ctx.inputs.get("abi"):
                 abi_map = mapper_mod.map_abi(ctx.inputs["abi"])
                 surface["abi"] = abi_map
@@ -319,6 +328,16 @@ class Web3HunterAgent:
             ctx.tig.kv_set("tool_status", tool_status)
         except Exception as exc:
             ctx.audit(self.name, "tool_doctor_error", str(exc))
+        if ctx.inputs.get("source_files"):
+            try:
+                from .source_analysis import analyze_source_files
+                source_findings = analyze_source_files(
+                    ctx.inputs["source_files"])
+                findings.extend(source_findings)
+                ctx.audit(self.name, "source_analysis_complete",
+                          f"{len(source_findings)} source hypotheses")
+            except Exception as exc:
+                ctx.audit(self.name, "source_analysis_error", str(exc))
         llm_result = self._llm_layer(ctx, sources)
         if llm_result.get("findings"):
             findings.extend(llm_result["findings"])

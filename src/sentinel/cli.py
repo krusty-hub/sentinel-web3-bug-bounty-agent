@@ -77,6 +77,17 @@ def _read_inputs(args: argparse.Namespace) -> dict[str, Any]:
         solidity[Path(path).name] = Path(path).read_text(encoding="utf-8")
     if solidity:
         inputs["solidity"] = solidity
+    source_files = []
+    if getattr(args, "source_file", None) or getattr(args, "source_dir", None):
+        from .source_analysis import collect_source_files
+        for path in getattr(args, "source_file", None) or []:
+            source_files.extend(collect_source_files(
+                path, include_tests=bool(getattr(args, "include_tests", False))))
+        for path in getattr(args, "source_dir", None) or []:
+            source_files.extend(collect_source_files(
+                path, include_tests=bool(getattr(args, "include_tests", False))))
+    if source_files:
+        inputs["source_files"] = source_files
     bundles = []
     for path in getattr(args, "bundle", None) or []:
         bundles.append({"name": Path(path).name,
@@ -505,6 +516,14 @@ def _add_input_args(p: argparse.ArgumentParser) -> None:
                    help="Solidity source file (repeatable)")
     p.add_argument("--bundle", action="append", default=[],
                    help="JS bundle file (repeatable)")
+    p.add_argument("--source-file", action="append", default=[],
+                   help="non-Solidity source file: C, C++, Go, Rust, "
+                        "Python, JS, TS (repeatable)")
+    p.add_argument("--source-dir", action="append", default=[],
+                   help="source tree to analyze as text only, never "
+                        "built or executed (repeatable)")
+    p.add_argument("--include-tests", action="store_true",
+                   help="include test directories in source analysis")
     p.add_argument("--abi", help="ABI JSON file")
     p.add_argument("--openapi", help="OpenAPI/Swagger JSON file")
     p.add_argument("--base-url", help="in-scope target base URL")

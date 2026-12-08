@@ -124,3 +124,5 @@ service.
 | Roadmap phases 1 to 4 | all layers implemented in code | live milestones (first submitted finding, ROI) depend on operator engagements and program authorization, not code |
 | Solana support | scope identifiers and program scope | Anchor program analysis is out of scope for the EVM detectors |
 | Benchmarking vs Code4rena | not implemented as a dataset | requires contest datasets; detector and parser fixtures cover regression instead |
+
+| Generic source analysis for non-Solidity targets (C, C++, Go, Rust, Python, JS, TS), known-issue exclusion | `source_analysis.py`, `dedupe.py` known_issue_match | `test_source_analysis.py` |

@@ -56,6 +56,11 @@ sentinel recon --scope scope.json --db engagement/sentinel.db --online
 sentinel map --scope scope.json --db engagement/sentinel.db --bundle app.js
 sentinel hunt-web3 --scope scope.json --db engagement/sentinel.db \
   --contract-file Vault.sol --tvl 50000000 --bounty-cap 100000
+
+# Non-Solidity targets (node software in C, C++, Go, Rust, Python, JS, TS).
+# Source trees are read as text only, never built or executed.
+sentinel run --scope scope.json --db engagement/sentinel.db \
+  --source-dir ./node-src --source-dir ./indexer-src
 sentinel hunt-web2 --scope scope.json --db engagement/sentinel.db \
   --base-url https://app.example.com --authorized-active \
   --sessions sessions.json --endpoints endpoints.json --resource-ids 1
